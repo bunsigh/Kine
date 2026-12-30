@@ -71,8 +71,8 @@ pub fn own_accent(s: &Settings) -> Rgb {
 
 /// Goes to another theme. The accent colour you picked stays.
 pub fn switch(s: &mut Settings, name: &str) {
-    // Your own one starts as the theme you had.
-    if name == OWN {
+    // Your own one starts as the theme you had, until you mix something yourself.
+    if name == OWN && THEMES.iter().any(|t| s.own_theme == [t.back, t.card, t.text]) {
         let t = picked(s);
         s.own_theme = [t.back, t.card, t.text];
     }
@@ -130,6 +130,20 @@ mod tests {
             switch(&mut s, name);
             assert_eq!((s.theme.as_str(), s.accent), (name, Some([1, 160, 255])));
         }
+    }
+
+    #[test]
+    fn your_own_colours_stay() {
+        let mut s = Settings::default();
+        switch(&mut s, "Light");
+        switch(&mut s, OWN);
+        assert_eq!(s.own_theme, [THEMES[1].back, THEMES[1].card, THEMES[1].text]);
+        s.own_theme[0] = [10, 40, 60];
+        let mixed = s.own_theme;
+        for name in ["Dark", OWN, "Black", OWN] {
+            switch(&mut s, name);
+        }
+        assert_eq!(s.own_theme, mixed);
     }
 
     /// Words have to stand out from what is behind them, in every theme.
