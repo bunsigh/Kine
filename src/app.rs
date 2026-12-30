@@ -1,7 +1,7 @@
 //! The window, the shortcut, and the switch that starts and stops recordings.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -10,8 +10,8 @@ use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Sense, 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::System::Com::*;
-use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, SetProcessWorkingSetSize};
-use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, SetProcessWorkingSetSize};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, RegisterHotKey, UnregisterHotKey};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, w};
@@ -88,6 +88,8 @@ enum Update {
     Loading(usize),
 }
 
+const NEITHER: usize = 2;
+
 /// Shared between the window, the shortcuts and the recording.
 struct Control {
     phase: Mutex<Phase>,
@@ -105,6 +107,8 @@ struct Control {
     /// For recording, and for saving a replay.
     shortcut_taken: [AtomicBool; 2],
     shortcut_thread: AtomicU32,
+    /// Which of the two is being changed, or NEITHER. Both are off until that is done.
+    choosing: AtomicUsize,
     window: AtomicIsize,
     ctx: egui::Context,
 }
@@ -312,6 +316,7 @@ impl Control {
 
     /// Kine goes on without its window. Shortcuts, a recording and the replay keep working.
     fn hide(&self) {
+        self.choose(NEITHER);
         let _ = unsafe { ShowWindow(self.window(), SW_HIDE) };
         give_memory_back();
     }
@@ -354,6 +359,12 @@ impl Control {
                 self.finish(); // still saves the recording
                 std::process::exit(0);
             }
+        }
+    }
+
+    fn choose(&self, which: usize) {
+        if self.choosing.swap(which, Ordering::Relaxed) != which {
+            self.refresh_shortcut();
         }
     }
 
@@ -422,10 +433,26 @@ fn listen_for_shortcut(control: Arc<Control>) {
         let mut msg = MSG::default();
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE); // gives this thread a message queue
         control.shortcut_thread.store(GetCurrentThreadId(), Ordering::Relaxed);
-        let set = || {
+        let choosing = || control.choosing.load(Ordering::Relaxed) != NEITHER;
+        let mut timer = 0;
+        let mut set = || {
             let s = control.settings.lock().unwrap().clone();
             let _ = UnregisterHotKey(None, 0);
             let _ = UnregisterHotKey(None, 1);
+            let _ = KillTimer(None, timer);
+            if choosing() {
+                // Windows would keep the keys away from the window, and start a recording.
+                timer = SetTimer(None, 0, 200, None);
+                return;
+            }
+            // The keys that were just picked should not count as pressed.
+            let held = |k: Shortcut| GetAsyncKeyState(k.key as i32) < 0;
+            for _ in 0..200 {
+                if !held(s.shortcut) && !held(s.replay_shortcut) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
             for (i, k) in [s.shortcut, s.replay_shortcut].into_iter().enumerate() {
                 // While replay is off, other programs can have its shortcut.
                 let wanted = i == 0 || s.replay > 0;
@@ -437,6 +464,12 @@ fn listen_for_shortcut(control: Arc<Control>) {
         set();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             match msg.message {
+                // In another program, or with Kine hidden, the shortcuts have to work again.
+                WM_TIMER if choosing() && !in_front() => {
+                    control.choosing.store(NEITHER, Ordering::Relaxed);
+                    set();
+                }
+                WM_HOTKEY if choosing() => {}
                 WM_HOTKEY if msg.wParam.0 == 1 => control.save_replay(),
                 WM_HOTKEY => control.toggle(),
                 WM_APP => set(),
@@ -444,6 +477,15 @@ fn listen_for_shortcut(control: Arc<Control>) {
             }
         }
     });
+}
+
+/// If the keys go to Kine now.
+fn in_front() -> bool {
+    unsafe {
+        let mut process = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut process));
+        process == GetCurrentProcessId()
+    }
 }
 
 /// The window Kine is drawn in. Call this on the thread that made it.
@@ -559,8 +601,6 @@ struct App {
     list_open: bool,
     programs: Vec<Program>,
     near_programs: bool,
-    /// Which of the two shortcuts is being changed.
-    choosing_shortcut: Option<usize>,
     opened: Instant,
     tidied: bool,
 }
@@ -623,6 +663,7 @@ impl App {
             closing: AtomicBool::new(false),
             shortcut_taken: Default::default(),
             shortcut_thread: AtomicU32::new(0),
+            choosing: AtomicUsize::new(NEITHER),
             window: AtomicIsize::new(own_window()),
             ctx: cc.egui_ctx.clone(),
             settings: Mutex::new(settings.clone()),
@@ -666,7 +707,6 @@ impl App {
             list_open: false,
             programs: Vec::new(),
             near_programs: false,
-            choosing_shortcut: None,
             opened: Instant::now(),
             tidied: false,
         }
@@ -691,7 +731,7 @@ impl App {
             }
             if let Some(tab) = pick {
                 self.tab = tab;
-                self.choosing_shortcut = None;
+                self.control.choose(NEITHER);
                 self.sure = false;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -871,11 +911,11 @@ impl App {
     }
 
     fn shortcut(&mut self, ui: &mut egui::Ui, which: usize, name: &str, shortcut: &mut Shortcut) {
-        let choosing = self.choosing_shortcut == Some(which);
+        let choosing = self.control.choosing.load(Ordering::Relaxed) == which;
         row(ui, name, |ui| {
             let text = if choosing { "Press the new keys...".to_string() } else { shortcut.name() };
             if ui.add_sized([ui.available_width(), 28.0], egui::Button::new(text)).clicked() {
-                self.choosing_shortcut = if choosing { None } else { Some(which) };
+                self.control.choose(if choosing { NEITHER } else { which });
             }
         });
         if choosing {
@@ -887,10 +927,10 @@ impl App {
             });
             if let Some((key, held)) = pressed {
                 if key == egui::Key::Escape {
-                    self.choosing_shortcut = None;
+                    self.control.choose(NEITHER);
                 } else if let Some(key) = windows_key(key, held.ctrl || held.alt) {
                     *shortcut = Shortcut { ctrl: held.ctrl, alt: held.alt, shift: held.shift, key };
-                    self.choosing_shortcut = None;
+                    self.control.choose(NEITHER);
                 }
             }
         } else if self.control.shortcut_taken[which].load(Ordering::Relaxed) {
