@@ -32,6 +32,7 @@ It leaves out streaming, scenes and webcams on purpose, to stay small.
 | Hide Kine | Close the window. It keeps running by the clock |
 | Quit Kine | Right-click its icon by the clock, then **Quit** |
 | Update Kine | Click **Update** in the bottom corner when it shows up |
+| Pick the sound for replays | Open **Sound from** under **Replay**, and tick what they should hear |
 | Change the replay length | Type the seconds in the settings and press <kbd>Enter</kbd> |
 | Change a shortcut | Click it in the settings, then press the new keys |
 

@@ -23,7 +23,7 @@ use crate::dot;
 use crate::icon;
 use crate::recorder::{self, Job, Volumes};
 use crate::replay::{self, Ring};
-use crate::settings::{RATES, REPLAY_LIMITS, Settings, Shortcut};
+use crate::settings::{RATES, REPLAY_LIMITS, ReplaySound, Settings, Shortcut};
 use crate::startup;
 use crate::theme::{self, Colours, OWN, THEMES, now as colours};
 use crate::tray::{self, Look, Pick};
@@ -51,6 +51,14 @@ impl Plan {
     fn new(target: Target, s: &Settings) -> Self {
         let sound = if s.game { audio::sources(&s.sound_from) } else { Vec::new() };
         Self { target, sound, mic: s.mic, clean_mic: s.clean_mic, fps: s.fps }
+    }
+
+    /// Replays can have their own choice of sound.
+    fn for_replay(target: Target, s: &Settings) -> Self {
+        let same = Self::new(target, s);
+        let Some(own) = &s.replay_sound else { return same };
+        let sound = if own.everything || !own.from.is_empty() { audio::sources(&own.from) } else { Vec::new() };
+        Self { sound, mic: own.mic, ..same }
     }
 
     fn job(self, volumes: &Arc<Volumes>) -> Job {
@@ -154,7 +162,7 @@ impl Control {
         if settings.replay == 0 || self.closing.load(Ordering::Relaxed) {
             return None;
         }
-        Some(Plan::new(self.target.lock().unwrap().clone()?, &settings))
+        Some(Plan::for_replay(self.target.lock().unwrap().clone()?, &settings))
     }
 
     /// Call this when anything changed that a replay depends on.
@@ -605,7 +613,8 @@ struct App {
     targets: Vec<Target>,
     list_open: bool,
     programs: Vec<Program>,
-    near_programs: bool,
+    /// The list that the mouse is at.
+    near_programs: &'static str,
     /// The number that is being typed, and what it is for.
     typing: Option<(&'static str, String)>,
     opened: Instant,
@@ -715,7 +724,7 @@ impl App {
             targets,
             list_open: false,
             programs: Vec::new(),
-            near_programs: false,
+            near_programs: "",
             typing: None,
             opened: Instant::now(),
             tidied: false,
@@ -823,15 +832,15 @@ impl App {
         self.list_open = open;
     }
 
-    fn sound(&self, ui: &mut egui::Ui, name: &str, on: &mut bool, volume: &mut f32, ready: bool) {
+    fn sound(&self, ui: &mut egui::Ui, name: &str, on: &mut bool, volume: &mut f32, in_replay: bool, ready: bool) {
         ui.horizontal(|ui| {
             // Which sounds to record is fixed once it runs, how loud is not.
             ui.add_enabled_ui(ready, |ui| ui.add_sized([110.0, 24.0], Left(on, name)));
-            ui.add_enabled_ui(*on, |ui| {
+            ui.add_enabled_ui(*on || in_replay, |ui| {
                 ui.spacing_mut().slider_width = ui.available_width() - 56.0;
                 ui.add(egui::Slider::new(volume, 0.0..=200.0).show_value(false).step_by(1.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(format!("{volume:.0}%")).color(if *on { colours().text } else { colours().dim }));
+                    ui.label(RichText::new(format!("{volume:.0}%")).color(if *on || in_replay { colours().text } else { colours().dim }));
                 });
             });
         });
@@ -839,40 +848,76 @@ impl App {
 
     /// Which programs to listen to.
     fn sound_from(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
-        let from = &mut settings.sound_from;
-        let names: Vec<&str> = from.iter().map(|a| a.name.as_str()).collect();
-        let text = if names.is_empty() { "Everything".to_string() } else { names.join(", ") };
+        let from = &settings.sound_from;
+        let text = if from.is_empty() { "Everything".to_string() } else { names(from).join(", ") };
+        self.pick_sound(ui, "sound from", text, settings, |ui, programs, settings| {
+            let from = &mut settings.sound_from;
+            let mut everything = from.is_empty();
+            if ui.checkbox(&mut everything, "Everything").clicked() {
+                from.clear();
+            }
+            tick_programs(ui, programs, from);
+        });
+    }
+
+    /// What replays hear. It starts empty when it stops being the same as a recording.
+    fn replay_sound(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
+        let text = match &settings.replay_sound {
+            None => "Same as above".to_string(),
+            Some(sound) => {
+                let mut list = if sound.everything { vec!["Everything"] } else { names(&sound.from) };
+                list.extend(sound.mic.then_some("Mic"));
+                if list.is_empty() { "No sound".to_string() } else { list.join(", ") }
+            }
+        };
+        self.pick_sound(ui, "replay sound", text, settings, |ui, programs, settings| {
+            let mut same = settings.replay_sound.is_none();
+            if ui.checkbox(&mut same, "Same as above").clicked() {
+                settings.replay_sound = if same { None } else { Some(ReplaySound::default()) };
+            }
+            let mut sound = settings.replay_sound.clone().unwrap_or_default();
+            ui.checkbox(&mut sound.mic, "Mic");
+            if ui.checkbox(&mut sound.everything, "Everything").clicked() {
+                sound.from.clear();
+            }
+            if tick_programs(ui, programs, &mut sound.from) {
+                sound.everything = false;
+            }
+            if settings.replay_sound.is_some() || sound != ReplaySound::default() {
+                settings.replay_sound = Some(sound);
+            }
+        });
+    }
+
+    /// A list to tick sounds in, with the programs that are open now.
+    fn pick_sound(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: &'static str,
+        text: String,
+        settings: &mut Settings,
+        add: impl FnOnce(&mut egui::Ui, &[Program], &mut Settings),
+    ) {
         let near = row(ui, "Sound from", |ui| {
-            let list = combo(ui, "sound from", text).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-            let shown = list.show_ui(ui, |ui| {
-                let mut everything = from.is_empty();
-                if ui.checkbox(&mut everything, "Everything").clicked() {
-                    from.clear();
-                }
-                for a in &self.programs {
-                    let mut on = from.iter().any(|b| b.exe == a.exe);
-                    if ui.checkbox(&mut on, &a.name).clicked() {
-                        from.retain(|b| b.exe != a.exe);
-                        if on {
-                            from.push(a.clone());
-                        }
-                    }
-                }
-            });
+            let list = combo(ui, id, text).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            let shown = list.show_ui(ui, |ui| add(ui, &self.programs, settings));
             shown.inner.is_some() || shown.response.hovered()
         });
         // Look when the mouse gets there, so the list is complete (and tall enough) when it opens.
-        if near && !self.near_programs {
+        if near && self.near_programs != id {
+            self.near_programs = id;
             self.programs = apps::with_windows(&capture::targets());
             // Those that are picked but not open stay in the list.
-            for a in &settings.sound_from {
+            let replay = settings.replay_sound.iter().flat_map(|s| &s.from);
+            for a in settings.sound_from.iter().chain(replay) {
                 if self.programs.iter().all(|p| p.exe != a.exe) {
                     self.programs.push(a.clone());
                 }
             }
             ui.ctx().request_repaint();
+        } else if !near && self.near_programs == id {
+            self.near_programs = "";
         }
-        self.near_programs = near;
     }
 
     fn frame_rate(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
@@ -934,6 +979,7 @@ impl App {
                 });
             });
         });
+        ui.add_enabled_ui(settings.replay > 0, |ui| self.replay_sound(ui, settings));
         let note = self.control.replay.note.lock().unwrap().clone();
         if settings.replay > 0 && !note.is_empty() {
             ui.label(RichText::new(note).color(colours().dim));
@@ -1014,10 +1060,12 @@ impl App {
             ui.add_enabled_ui(ready, |ui| self.source(ui));
         });
         card(ui, |ui| {
-            self.sound(ui, "Sound", &mut settings.game, &mut settings.game_volume, ready);
+            let own = settings.replay_sound.as_ref().filter(|_| settings.replay > 0);
+            let (sound, mic) = own.map_or((false, false), |s| (s.everything || !s.from.is_empty(), s.mic));
+            self.sound(ui, "Sound", &mut settings.game, &mut settings.game_volume, sound, ready);
             ui.add_enabled_ui(ready && settings.game, |ui| self.sound_from(ui, settings));
-            self.sound(ui, "Mic", &mut settings.mic, &mut settings.mic_volume, ready);
-            ui.add_enabled_ui(ready && settings.mic, |ui| {
+            self.sound(ui, "Mic", &mut settings.mic, &mut settings.mic_volume, mic, ready);
+            ui.add_enabled_ui(ready && (settings.mic || mic), |ui| {
                 row(ui, "", |ui| ui.checkbox(&mut settings.clean_mic, "Noise suppression"))
             });
         });
@@ -1182,6 +1230,26 @@ fn reset_button(ui: &mut egui::Ui, on: bool, reset: impl FnOnce()) {
     if ui.add_enabled(on, egui::Button::new("Reset").min_size(vec2(70.0, 28.0))).clicked() {
         reset();
     }
+}
+
+fn names(programs: &[Program]) -> Vec<&str> {
+    programs.iter().map(|a| a.name.as_str()).collect()
+}
+
+/// True when one was clicked.
+fn tick_programs(ui: &mut egui::Ui, programs: &[Program], picked: &mut Vec<Program>) -> bool {
+    let mut clicked = false;
+    for a in programs {
+        let mut on = picked.iter().any(|b| b.exe == a.exe);
+        if ui.checkbox(&mut on, &a.name).clicked() {
+            picked.retain(|b| b.exe != a.exe);
+            if on {
+                picked.push(a.clone());
+            }
+            clicked = true;
+        }
+    }
+    clicked
 }
 
 fn heading(ui: &mut egui::Ui, text: &str) {
@@ -1445,6 +1513,27 @@ fn style(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replays_can_have_their_own_sound() {
+        let game = Program { exe: "Game.exe".into(), name: "Game".into() };
+        let target = Target { handle: Handle::Screen(1), name: "Screen".into() };
+        let mut s = Settings { mic: true, sound_from: vec![game.clone()], ..Default::default() };
+        let hears = |s: &Settings| {
+            let plan = Plan::for_replay(target.clone(), s);
+            (plan.sound, plan.mic)
+        };
+        let only_game = vec![Source::App(game.clone(), vec![])];
+        assert_eq!(hears(&s), (only_game.clone(), true));
+        s.replay_sound = Some(ReplaySound::default());
+        assert_eq!(hears(&s), (vec![], false));
+        s.replay_sound = Some(ReplaySound { mic: true, everything: true, from: vec![] });
+        assert_eq!(hears(&s), (vec![Source::Everything], true));
+        (s.game, s.mic, s.sound_from) = (false, false, vec![]);
+        s.replay_sound = Some(ReplaySound { mic: false, everything: false, from: vec![game] });
+        assert_eq!(hears(&s), (only_game, false));
+        assert_eq!(Plan::new(target.clone(), &s).sound, vec![]);
+    }
 
     /// Clicks on the line at these times (in seconds), and counts the double-clicks it noticed.
     fn click_at(times: &[f64]) -> usize {

@@ -62,6 +62,15 @@ impl Shortcut {
     }
 }
 
+/// What a replay hears, when that is not the same as a recording.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ReplaySound {
+    pub mic: bool,
+    pub everything: bool,
+    /// Only these programs, when it is not everything.
+    pub from: Vec<App>,
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct Settings {
     pub game: bool,
@@ -79,6 +88,8 @@ pub struct Settings {
     /// How many it holds when it gets turned on.
     pub replay_length: u32,
     pub replay_shortcut: Shortcut,
+    /// None is the same sound as a recording.
+    pub replay_sound: Option<ReplaySound>,
     /// The X puts Kine by the clock instead of closing it.
     pub to_tray: bool,
     pub on_top: bool,
@@ -113,6 +124,7 @@ impl Default for Settings {
             replay: 0,
             replay_length: 30,
             replay_shortcut: Shortcut { ctrl: false, alt: true, shift: false, key: 121 }, // Alt + F10
+            replay_sound: None,
             to_tray: true,
             on_top: false,
             dot: false,
@@ -150,6 +162,15 @@ fn number(text: &str, (least, most): (u32, u32)) -> Option<u32> {
     text.parse().ok().filter(|n| (least..=most).contains(n))
 }
 
+const EVERYTHING: &str = "everything";
+const SAME: &str = "same as recordings";
+
+/// A list of files and names. Neither can hold a "|" (see `plain`), so it safely separates them.
+fn programs(text: &str) -> Vec<App> {
+    let parts: Vec<&str> = text.split('|').collect();
+    parts.chunks_exact(2).map(|p| App { exe: p[0].into(), name: p[1].into() }).collect()
+}
+
 fn file() -> PathBuf {
     std::env::current_exe().unwrap_or_default().with_file_name("settings.txt")
 }
@@ -167,6 +188,7 @@ impl Settings {
         let mut s = Self::default();
         // Version 1.0.0 had no line for on or off, only the seconds, with 0 for off.
         let (mut on, mut seconds) = (None, 0);
+        let mut replay_mic = false;
         for line in text.lines() {
             let Some((name, value)) = line.split_once('=') else { continue };
             let (name, value) = (name.trim(), value.trim());
@@ -198,13 +220,17 @@ impl Settings {
                 }
                 "dot while recording" => s.dot = value == "on",
                 "sound from" => {
-                    // Neither can hold a "|" (see `plain`), so it safely separates them.
-                    let parts: Vec<&str> = value.split('|').collect();
-                    let app = |p: &[&str]| App { exe: p[0].into(), name: p[1].into() };
-                    s.sound_from = parts.chunks_exact(2).map(app).collect();
+                    s.sound_from = programs(value);
                 }
+                "replay sound from" if value != SAME => {
+                    s.replay_sound = Some(ReplaySound { mic: false, everything: value == EVERYTHING, from: programs(value) });
+                }
+                "replay mic" => replay_mic = value == "on",
                 _ => {}
             }
+        }
+        if let Some(sound) = &mut s.replay_sound {
+            sound.mic = replay_mic;
         }
         if seconds > 0 {
             s.replay_length = seconds;
@@ -215,11 +241,19 @@ impl Settings {
 
     fn write(&self) -> String {
         let on = |b| if b { "on" } else { "off" };
-        let from = self.sound_from.iter().map(|a| format!("{}|{}", plain(&a.exe), plain(&a.name))).collect::<Vec<_>>().join("|");
-        let from = if from.is_empty() { "everything" } else { &from };
+        let list = |l: &[App]| l.iter().map(|a| format!("{}|{}", plain(&a.exe), plain(&a.name))).collect::<Vec<_>>().join("|");
+        let from = if self.sound_from.is_empty() { EVERYTHING.into() } else { list(&self.sound_from) };
+        let replay_from = match &self.replay_sound {
+            None => SAME.into(),
+            Some(sound) if sound.everything => EVERYTHING.into(),
+            Some(sound) if sound.from.is_empty() => "nothing".into(),
+            Some(sound) => list(&sound.from),
+        };
+        let replay_mic = on(self.replay_sound.as_ref().is_some_and(|s| s.mic));
         format!(
             "game sound = {}\ngame volume = {:.0}\nmic = {}\nmic volume = {:.0}\nnoise suppression = {}\nfolder = {}\nshortcut = {}\nframes per second = {}\n\
              sound from = {from}\nreplay = {}\nreplay seconds = {}\nreplay shortcut = {}\n\
+             replay sound from = {replay_from}\nreplay mic = {replay_mic}\n\
              close to tray = {}\nalways on top = {}\ndot while recording = {}\nlook for updates = {}\n\
              theme = {}\naccent = {}\nown theme = {}\n",
             on(self.game),
@@ -286,6 +320,7 @@ mod tests {
             replay: 300,
             replay_length: 300,
             replay_shortcut: Shortcut { ctrl: false, alt: true, shift: true, key: 122 },
+            replay_sound: None,
             to_tray: false,
             on_top: true,
             dot: true,
@@ -297,6 +332,11 @@ mod tests {
         assert_eq!(Settings::read(&s.write()), s);
         let off = Settings { replay: 0, ..s.clone() };
         assert_eq!(Settings::read(&off.write()), off);
+        let hears = |mic, everything, from: &[App]| Some(ReplaySound { mic, everything, from: from.to_vec() });
+        for sound in [None, hears(true, false, &[]), hears(false, false, &[]), hears(true, true, &[]), hears(false, false, &s.sound_from)] {
+            let own = Settings { replay_sound: sound, ..s.clone() };
+            assert_eq!(Settings::read(&own.write()), own);
+        }
         assert_eq!(s.shortcut.name(), "Ctrl + Shift + R");
         assert_eq!(Settings::read("rubbish\nmic volume = loud\nframes per second = 7\nreplay seconds = -1"), Settings::default());
         // Version 1.0.0 had no line for on or off.
