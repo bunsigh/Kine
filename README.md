@@ -1,12 +1,12 @@
 <p align="center"><img src="assets/icon.png" width="110" alt=""></p>
 <h1 align="center">Kine</h1>
 <p align="center">A small and simple screen recorder for Windows.</p>
-<p align="center"><img src="assets/window.png" width="330" alt="Kine's window: a red Record button with the settings below it"></p>
+<p align="center"><img src="assets/window.png" width="330" alt="Recording in Kine"> <img src="assets/settings.png" width="330" alt="The settings"></p>
 
 ## What it does
 
 - **Records your screen or one window** at 30, 60 or 120 fps
-- **Replays:** press a shortcut to save the last 2 minutes
+- **Replays:** press a shortcut to save the last 30 seconds to 5 minutes
 - **Sound** from everything, or only from the programs you tick
 - **Your mic**, with noise suppression against keyboard clicks and fans
 - **Stays out of the way** in the system tray, with shortcuts that work in games
@@ -23,9 +23,10 @@ It leaves out streaming, scenes and webcams on purpose, to stay small.
 | To... | Do this |
 | --- | --- |
 | Save a replay | Tick **Replay**, then press <kbd>Alt</kbd> + <kbd>F10</kbd> |
+| Change settings | Click the gear at the top |
 | Hide Kine | Close the window. It keeps running by the clock |
 | Quit Kine | Right-click its icon by the clock, then **Quit** |
-| Change a shortcut | Click it, then press the new keys |
+| Change a shortcut | Click it in the settings, then press the new keys |
 
 ## Get it
 
