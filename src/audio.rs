@@ -24,6 +24,8 @@ use windows::core::{Error, HRESULT, Interface, Ref, Result, implement, w};
 use crate::apps::{self, App};
 
 pub const RATE: u32 = 48_000;
+/// Windows keeps 200 ms of sound for us, so there is no hurry in getting it.
+const PAUSE: Duration = Duration::from_millis(25);
 
 /// Turns a time (in 100 ns steps) into a sample number on the shared clock.
 pub fn sample_at(time: i64) -> i64 {
@@ -145,11 +147,13 @@ fn curve(p: &[[f32; 2]; 4], t: f32) -> [f32; 2] {
 /// Uses DeepFilterNet, a small neural network that runs on the processor.
 pub struct Cleaner {
     network: DfTract,
-    /// The next sample to read.
-    next: Option<i64>,
     /// How many samples of what comes out next are from before the first one.
     early: usize,
-    ready: VecDeque<f32>,
+    /// How many pieces of total silence came after the last sound.
+    silent: usize,
+    /// Not enough for a whole piece yet.
+    rest: Vec<f32>,
+    clean: Vec<f32>,
 }
 
 impl Cleaner {
@@ -160,32 +164,66 @@ impl Cleaner {
         let network = DfTract::new(DfParams::default(), &how).ok()?;
         // It looks at a few pieces before giving the first one back, 30 ms in all.
         let early = (network.lookahead + 1) * network.hop_size;
-        Some(Self { network, next: None, early, ready: VecDeque::new() })
+        let clean = vec![0.0; network.hop_size];
+        Some(Self { network, early, silent: usize::MAX, rest: Vec::new(), clean })
     }
 
-    /// Fills `out` with clean samples from `from` on, which has to be where the last call ended.
-    /// `read` is asked for up to 40 ms more than that, because of the delay.
-    pub fn read(&mut self, from: i64, out: &mut [[f32; 2]], mut read: impl FnMut(i64, &mut [[f32; 2]])) {
+    /// Takes the next sound, and gives back what is clean by now. That is 30 to 40 ms behind.
+    pub fn clean(&mut self, sound: impl Iterator<Item = f32>, mut out: impl FnMut(&[f32])) {
+        self.rest.extend(sound);
         let len = self.network.hop_size;
-        let (mut raw, mut clean) = (vec![[0.0; 2]; len], vec![0.0; len]);
-        while self.ready.len() < out.len() {
-            let at = self.next.unwrap_or(from);
-            raw.fill([0.0; 2]);
-            read(at, &mut raw);
-            let voice: Vec<f32> = raw.iter().map(|s| (s[0] + s[1]) * 0.5).collect();
-            let shape = (1, len);
-            let worked = ArrayView2::from_shape(shape, &voice).ok().zip(ArrayViewMut2::from_shape(shape, &mut clean).ok());
-            if worked.is_none_or(|(voice, clean)| self.network.process(voice, clean).is_err()) {
-                clean.fill(0.0);
+        let shape = (1, len);
+        let hiss: Vec<f32> = (0..len).map(|i| if i % 2 == 0 { 3.3e-4 } else { -3.3e-4 }).collect();
+        let mut done = 0;
+        while let Some(mut raw) = self.rest.get(done..done + len) {
+            // The network stands still in total silence, with the end of the last word still inside.
+            // The faintest sound it reacts to, too high to hear, brings that out.
+            let silent = raw.iter().map(|v| v * v).sum::<f32>() / len as f32 <= 1e-7;
+            self.silent = if silent { self.silent.saturating_add(1) } else { 0 };
+            if (1..=4).contains(&self.silent) {
+                raw = &hiss;
+            }
+            let worked = ArrayView2::from_shape(shape, raw).ok().zip(ArrayViewMut2::from_shape(shape, &mut self.clean).ok());
+            if worked.is_none_or(|(raw, clean)| self.network.process(raw, clean).is_err()) {
+                self.clean.fill(0.0);
             }
             let skip = self.early.min(len);
             self.early -= skip;
-            self.ready.extend(&clean[skip..]);
-            self.next = Some(at + len as i64);
+            out(&self.clean[skip..]);
+            done += len;
         }
-        for o in out {
-            *o = [self.ready.pop_front().unwrap_or(0.0); 2];
+        self.rest.drain(..done);
+    }
+}
+
+/// Where a listener puts its sound. The noise is taken out here, on the listener's own thread,
+/// so the pictures never have to wait for it.
+struct Inbox {
+    ready: Arc<Mutex<Waiting>>,
+    cleaner: Option<Cleaner>,
+    /// Sound that still has its noise.
+    raw: Waiting,
+    /// Where the next clean sample goes.
+    next: i64,
+}
+
+impl Inbox {
+    fn add(&mut self, placer: &mut Placer, at: f64, broken: bool, input: impl Iterator<Item = [f32; 2]>) {
+        let Some(cleaner) = &mut self.cleaner else {
+            return placer.add(at, broken, input, &mut self.ready.lock().unwrap());
+        };
+        placer.add(at, broken, input, &mut self.raw);
+        if self.next == i64::MIN {
+            self.next = self.raw.first;
         }
+        let (ready, next) = (&self.ready, &mut self.next);
+        cleaner.clean(self.raw.samples.drain(..).map(|s| (s[0] + s[1]) * 0.5), |clean| {
+            let mut ready = ready.lock().unwrap();
+            for s in clean {
+                ready.put(*next, [*s; 2]);
+                *next += 1;
+            }
+        });
     }
 }
 
@@ -195,7 +233,6 @@ pub struct Listener {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     volume: f32,
-    cleaner: Option<Cleaner>,
 }
 
 impl Listener {
@@ -209,9 +246,11 @@ impl Listener {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let mut index = 0;
             let _ = AvSetMmThreadCharacteristicsW(w!("Audio"), &mut index);
+            let cleaner = if clean { Cleaner::new() } else { None };
+            let mut inbox = Inbox { ready: w, cleaner, raw: Waiting::default(), next: i64::MIN };
             // If the device goes away (headphones unplugged), carry on with the next one.
             while !s.load(Ordering::Relaxed) {
-                let _ = listen(&source, &w, &k, &s);
+                let _ = listen(&source, &mut inbox, &k, &s);
                 k.store(false, Ordering::Relaxed);
                 for _ in 0..5 {
                     if !s.load(Ordering::Relaxed) {
@@ -220,7 +259,7 @@ impl Listener {
                 }
             }
         });
-        Self { waiting, working, stop, thread: Some(thread), volume: -1.0, cleaner: if clean { Cleaner::new() } else { None } }
+        Self { waiting, working, stop, thread: Some(thread), volume: -1.0 }
     }
 
     /// False when there is no device to listen to.
@@ -231,16 +270,7 @@ impl Listener {
     pub fn mix_into(&mut self, from: i64, out: &mut [[f32; 2]], volume: f32) {
         let before = if self.volume < 0.0 { volume } else { self.volume };
         self.volume = volume;
-        let mut waiting = self.waiting.lock().unwrap();
-        let Some(cleaner) = &mut self.cleaner else { return waiting.mix_into(from, out, before, volume) };
-        let mut clean = vec![[0.0; 2]; out.len()];
-        cleaner.read(from, &mut clean, |at, raw| waiting.mix_into(at, raw, 1.0, 1.0));
-        let len = out.len() as f32;
-        for (i, (o, s)) in out.iter_mut().zip(clean).enumerate() {
-            let v = before + (volume - before) * (i as f32 / len);
-            o[0] += s[0] * v;
-            o[1] += s[1] * v;
-        }
+        self.waiting.lock().unwrap().mix_into(from, out, before, volume);
     }
 }
 
@@ -321,7 +351,7 @@ unsafe fn app_client(process: u32) -> Result<IAudioClient> {
 }
 
 /// Runs until told to stop, the device or program goes away, or Windows switches to another device.
-unsafe fn listen(source: &Source, waiting: &Mutex<Waiting>, working: &AtomicBool, stop: &AtomicBool) -> Result<()> {
+unsafe fn listen(source: &Source, inbox: &mut Inbox, working: &AtomicBool, stop: &AtomicBool) -> Result<()> {
     unsafe {
         let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let flow = if *source == Source::Mic { eCapture } else { eRender };
@@ -381,7 +411,7 @@ unsafe fn listen(source: &Source, waiting: &Mutex<Waiting>, working: &AtomicBool
                 let input = (0..count as usize).map(|i| {
                     if silent { [0.0; 2] } else { (data as *const [f32; 2]).add(i).read_unaligned() }
                 });
-                placer.add(at, broken, input, &mut waiting.lock().unwrap());
+                inbox.add(&mut placer, at, broken, input);
                 capture.ReleaseBuffer(count)?;
             }
             if checked.elapsed() > Duration::from_secs(1) {
@@ -394,7 +424,7 @@ unsafe fn listen(source: &Source, waiting: &Mutex<Waiting>, working: &AtomicBool
                     break;
                 }
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(PAUSE);
         }
         client.Stop()
     }
