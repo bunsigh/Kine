@@ -1,0 +1,960 @@
+//! The window, the shortcut, and the switch that starts and stops recordings.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Sense, Stroke, vec2};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, SetProcessWorkingSetSize};
+use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{BOOL, HSTRING, w};
+
+use crate::apps::{self, App as Program};
+use crate::audio::{self, Source};
+use crate::capture::{self, Handle, Target};
+use crate::recorder::{self, Job, Volumes};
+use crate::replay::Ring;
+use crate::settings::{RATES, REPLAY, REPLAYS, Settings, Shortcut};
+use crate::tray::{self, Look, Pick};
+
+const BACK: Color32 = Color32::from_rgb(24, 25, 29);
+const FIELD: Color32 = Color32::from_rgb(38, 40, 46);
+const FIELD_LIT: Color32 = Color32::from_rgb(50, 53, 61);
+const TEXT: Color32 = Color32::from_rgb(232, 233, 237);
+const DIM: Color32 = Color32::from_rgb(150, 153, 163);
+const BLUE: Color32 = Color32::from_rgb(92, 140, 220);
+const RED: Color32 = Color32::from_rgb(214, 52, 64);
+const RED_LIT: Color32 = Color32::from_rgb(230, 72, 84);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Ready,
+    Starting,
+    Recording(Instant),
+    Saving,
+}
+
+/// Everything a replay depends on. When it changes, the replay has to start again.
+#[derive(Clone, PartialEq)]
+struct Plan {
+    target: Target,
+    sound: Vec<Source>,
+    mic: bool,
+    clean_mic: bool,
+    fps: i64,
+}
+
+impl Plan {
+    fn new(target: Target, s: &Settings) -> Self {
+        let sound = if s.game { audio::sources(&s.sound_from) } else { Vec::new() };
+        Self { target, sound, mic: s.mic, clean_mic: s.clean_mic, fps: s.fps }
+    }
+
+    fn job(self, volumes: &Arc<Volumes>) -> Job {
+        Job {
+            target: self.target.handle,
+            sound: self.sound,
+            mic: self.mic,
+            clean_mic: self.clean_mic,
+            fps: self.fps,
+            volumes: volumes.clone(),
+        }
+    }
+}
+
+/// The part that keeps the last minutes ready.
+struct Replay {
+    /// What it is recording right now.
+    plan: Mutex<Option<Plan>>,
+    ring: Mutex<Option<Arc<Ring>>>,
+    stop: AtomicBool,
+    wake: mpsc::Sender<()>,
+    /// Why it is not running, although it is on.
+    note: Mutex<String>,
+    saving: AtomicBool,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    save_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// Shared between the window, the shortcuts and the recording.
+struct Control {
+    phase: Mutex<Phase>,
+    settings: Mutex<Settings>,
+    target: Mutex<Option<Target>>,
+    volumes: Arc<Volumes>,
+    message: Mutex<String>,
+    /// The recording the message is about, if it is about one.
+    saved: Mutex<Option<PathBuf>>,
+    stop: AtomicBool,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    replay: Replay,
+    closing: AtomicBool,
+    /// For recording, and for saving a replay.
+    shortcut_taken: [AtomicBool; 2],
+    shortcut_thread: AtomicU32,
+    window: AtomicIsize,
+    ctx: egui::Context,
+}
+
+impl Control {
+    fn phase(&self) -> Phase {
+        *self.phase.lock().unwrap()
+    }
+
+    fn set_phase(&self, phase: Phase) {
+        *self.phase.lock().unwrap() = phase;
+        self.ctx.request_repaint();
+        tray::refresh();
+    }
+
+    fn say(&self, text: impl Into<String>) {
+        *self.saved.lock().unwrap() = None;
+        *self.message.lock().unwrap() = text.into();
+        self.ctx.request_repaint();
+    }
+
+    fn say_saved(&self, file: PathBuf, note: Option<String>) {
+        let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0) as f64 / 1_000_000.0;
+        let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let note = note.map(|n| format!("\n{n}")).unwrap_or_default();
+        self.say(format!("Saved {name} ({size:.0} MB){note}"));
+        *self.saved.lock().unwrap() = Some(file);
+    }
+
+    /// What the replay should be recording, if it is on.
+    fn wanted_replay(&self) -> Option<Plan> {
+        let settings = self.settings.lock().unwrap().clone();
+        if settings.replay == 0 || self.closing.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some(Plan::new(self.target.lock().unwrap().clone()?, &settings))
+    }
+
+    /// Call this when anything changed that a replay depends on.
+    fn refresh_replay(&self) {
+        let plan = self.replay.plan.lock().unwrap();
+        if *plan != self.wanted_replay() {
+            self.replay.stop.store(true, Ordering::Relaxed);
+            let _ = self.replay.wake.send(());
+        } else if let Some(ring) = &*self.replay.ring.lock().unwrap() {
+            ring.set_seconds(self.settings.lock().unwrap().replay);
+        }
+    }
+
+    fn replay_note(&self, text: impl Into<String>) {
+        *self.replay.note.lock().unwrap() = text.into();
+        self.ctx.request_repaint();
+    }
+
+    fn save_replay(self: &Arc<Self>) {
+        let pressed = recorder::now();
+        let Some(ring) = self.replay.ring.lock().unwrap().clone() else {
+            let off = self.settings.lock().unwrap().replay == 0;
+            return self.say(if off { "Replay is off." } else { "There is no replay yet." });
+        };
+        if self.replay.saving.swap(true, Ordering::Relaxed) {
+            return; // still busy with the last one
+        }
+        self.say("Saving the replay...");
+        let folder = self.settings.lock().unwrap().folder.clone();
+        let me = self.clone();
+        *self.replay.save_thread.lock().unwrap() = Some(thread::spawn(move || {
+            match ring.save(&folder, pressed) {
+                Ok(file) => me.say_saved(file, None),
+                Err(e) => me.say(e),
+            }
+            me.replay.saving.store(false, Ordering::Relaxed);
+            give_memory_back();
+        }));
+    }
+
+    /// Starts a recording, or stops the one that is running.
+    fn toggle(self: &Arc<Self>) {
+        {
+            let mut phase = self.phase.lock().unwrap();
+            match *phase {
+                Phase::Starting | Phase::Recording(_) => return self.stop.store(true, Ordering::Relaxed),
+                Phase::Saving => return,
+                Phase::Ready => *phase = Phase::Starting,
+            }
+        }
+        self.stop.store(false, Ordering::Relaxed);
+        self.say("");
+        let Some(target) = self.target.lock().unwrap().clone() else {
+            self.set_phase(Phase::Ready);
+            return self.say("Pick what to record first.");
+        };
+        let settings = self.settings.lock().unwrap().clone();
+        let me = self.clone();
+        *self.thread.lock().unwrap() = Some(thread::spawn(move || {
+            let result = recorder::record(
+                Plan::new(target, &settings).job(&me.volumes),
+                &settings.folder,
+                &me.stop,
+                || me.set_phase(Phase::Recording(Instant::now())),
+                || me.set_phase(Phase::Saving),
+            );
+            match result {
+                Ok(saved) => me.say_saved(saved.file, saved.note),
+                Err(e) => me.say(e),
+            }
+            me.set_phase(Phase::Ready);
+            give_memory_back();
+        }));
+    }
+
+    fn finish(&self) {
+        self.closing.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Relaxed);
+        self.replay.stop.store(true, Ordering::Relaxed);
+        let _ = self.replay.wake.send(());
+        // Saving may take a while. The replay only has to stop. If Windows gets stuck, a recording
+        // is still there as an unfinished file, and gets saved the next time Kine opens.
+        for (thread, limit) in [(&self.thread, 60), (&self.replay.save_thread, 60), (&self.replay.thread, 3)] {
+            let thread = thread.lock().unwrap().take();
+            if let Some(t) = thread {
+                recorder::wait_for(t, Duration::from_secs(limit));
+            }
+        }
+    }
+
+    fn window(&self) -> HWND {
+        HWND(self.window.load(Ordering::Relaxed) as _)
+    }
+
+    /// Kine goes on without its window. Shortcuts, a recording and the replay keep working.
+    fn hide(&self) {
+        let _ = unsafe { ShowWindow(self.window(), SW_HIDE) };
+        give_memory_back();
+    }
+
+    fn show(&self) {
+        unsafe {
+            let how = if IsIconic(self.window()).as_bool() { SW_RESTORE } else { SW_SHOW };
+            let _ = ShowWindow(self.window(), how);
+            let _ = SetForegroundWindow(self.window());
+        }
+        self.ctx.request_repaint();
+    }
+
+    /// What the icon by the clock shows.
+    fn look(&self) -> Look {
+        let s = self.settings.lock().unwrap().clone();
+        let phase = self.phase();
+        let (word, on) = match phase {
+            Phase::Ready => ("Record", true),
+            Phase::Starting => ("Starting...", false),
+            Phase::Recording(_) => ("Stop recording", true),
+            Phase::Saving => ("Saving...", false),
+        };
+        Look {
+            recording: matches!(phase, Phase::Recording(_)),
+            record: (format!("{word}\t{}", s.shortcut.name()), on),
+            replay: (format!("Save replay\t{}", s.replay_shortcut.name()), s.replay > 0),
+        }
+    }
+
+    fn picked(self: &Arc<Self>, pick: Pick) {
+        match pick {
+            Pick::Open => self.show(),
+            Pick::Record => self.toggle(),
+            Pick::SaveReplay => self.save_replay(),
+            Pick::Quit => {
+                // Not by closing the window, because a hidden window does not hear about that.
+                self.hide();
+                tray::remove();
+                self.finish(); // still saves the recording
+                std::process::exit(0);
+            }
+        }
+    }
+
+    /// Asks the shortcut's thread to use the shortcut in the settings.
+    fn refresh_shortcut(&self) {
+        unsafe {
+            let _ = PostThreadMessageW(self.shortcut_thread.load(Ordering::Relaxed), WM_APP, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Keeps a replay running for as long as it is on.
+fn keep_replays(control: Arc<Control>, woken: mpsc::Receiver<()>) {
+    let me = control.clone();
+    let thread = thread::spawn(move || {
+        while !me.closing.load(Ordering::Relaxed) {
+            while woken.try_recv().is_ok() {}
+            let plan = {
+                let mut plan = me.replay.plan.lock().unwrap();
+                me.replay.stop.store(false, Ordering::Relaxed);
+                *plan = me.wanted_replay();
+                plan.clone()
+            };
+            let Some(plan) = plan else {
+                me.replay_note("");
+                give_memory_back();
+                let _ = woken.recv();
+                continue;
+            };
+            // A game that was closed and opened again is a new window with the same name.
+            if let Handle::Window(window) = plan.target.handle
+                && !unsafe { IsWindow(Some(HWND(window as _))) }.as_bool()
+            {
+                match capture::targets().into_iter().find(|t| t.name == plan.target.name) {
+                    Some(new) => *me.target.lock().unwrap() = Some(new),
+                    None => {
+                        me.replay_note("Replay waits until that window is open again.");
+                        let _ = woken.recv_timeout(Duration::from_secs(5));
+                    }
+                }
+                continue;
+            }
+            let seconds = me.settings.lock().unwrap().replay;
+            let result = Ring::new(seconds).map_err(|e| e.to_string()).and_then(|ring| {
+                let begun = || {
+                    *me.replay.ring.lock().unwrap() = Some(ring.clone());
+                    me.replay_note("");
+                };
+                recorder::keep_replay(plan.job(&me.volumes), &ring, &me.replay.stop, begun)
+            });
+            *me.replay.ring.lock().unwrap() = None;
+            if let Err(e) = result
+                && !me.replay.stop.load(Ordering::Relaxed)
+            {
+                me.replay_note(format!("Replay starts again soon: {e}"));
+                let _ = woken.recv_timeout(Duration::from_secs(5));
+            }
+        }
+    });
+    *control.replay.thread.lock().unwrap() = Some(thread);
+}
+
+/// Waits for the shortcuts, which work in every program and game.
+fn listen_for_shortcut(control: Arc<Control>) {
+    thread::spawn(move || unsafe {
+        let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE); // gives this thread a message queue
+        control.shortcut_thread.store(GetCurrentThreadId(), Ordering::Relaxed);
+        let set = || {
+            let s = control.settings.lock().unwrap().clone();
+            let _ = UnregisterHotKey(None, 0);
+            let _ = UnregisterHotKey(None, 1);
+            for (i, k) in [s.shortcut, s.replay_shortcut].into_iter().enumerate() {
+                // While replay is off, other programs can have its shortcut.
+                let wanted = i == 0 || s.replay > 0;
+                let taken = wanted && RegisterHotKey(None, i as i32, k.modifiers(), k.key).is_err();
+                control.shortcut_taken[i].store(taken, Ordering::Relaxed);
+            }
+            control.ctx.request_repaint();
+        };
+        set();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            match msg.message {
+                WM_HOTKEY if msg.wParam.0 == 1 => control.save_replay(),
+                WM_HOTKEY => control.toggle(),
+                WM_APP => set(),
+                _ => {}
+            }
+        }
+    });
+}
+
+/// The window Kine is drawn in. Call this on the thread that made it.
+fn own_window() -> isize {
+    unsafe extern "system" fn look(window: HWND, found: LPARAM) -> BOOL {
+        let mut class = [0u16; 32];
+        unsafe {
+            let len = GetClassNameW(window, &mut class) as usize;
+            if class[..len] == *w!("Window Class").as_wide() {
+                *(found.0 as *mut isize) = window.0 as isize;
+            }
+        }
+        true.into()
+    }
+    let mut found = 0isize;
+    let _ = unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(look), LPARAM(&mut found as *mut _ as isize)) };
+    found
+}
+
+/// The graphics driver grabs memory at the start that it never needs again.
+fn give_memory_back() {
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+fn pick_folder(control: Arc<Control>) {
+    // On its own thread, so the timer keeps running behind the folder window.
+    thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let pick = || -> windows::core::Result<PathBuf> {
+            let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
+            dialog.SetTitle(w!("Where should recordings go?"))?;
+            dialog.Show(None)?;
+            let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = PathBuf::from(name.to_string().unwrap_or_default());
+            CoTaskMemFree(Some(name.0 as _));
+            Ok(path)
+        };
+        if let Ok(path) = pick() {
+            let mut s = control.settings.lock().unwrap();
+            s.folder = path;
+            s.save();
+            control.ctx.request_repaint();
+        }
+    });
+}
+
+fn open_folder(path: &Path) {
+    let _ = std::fs::create_dir_all(path);
+    unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(path), None, None, SW_SHOWNORMAL) };
+}
+
+/// Opens the folder with the file selected in it.
+pub fn show_file(file: &Path) -> windows::core::Result<()> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let mut item = std::ptr::null_mut();
+        SHParseDisplayName(&HSTRING::from(file), None, &mut item, 0, None)?;
+        let shown = SHOpenFolderAndSelectItems(item, None, 0);
+        CoTaskMemFree(Some(item as _));
+        shown
+    }
+}
+
+/// The line that names a saved recording. True when it was double-clicked.
+fn saved_line(ui: &mut egui::Ui, text: &str) -> bool {
+    let id = ui.scope_id().with("saved");
+    let lit = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let label = egui::Label::new(RichText::new(text).color(if lit { TEXT } else { DIM })).sense(Sense::click());
+    let line = ui.add(label).on_hover_cursor(egui::CursorIcon::PointingHand);
+    if line.hovered() != lit {
+        ui.data_mut(|d| d.insert_temp(id, line.hovered()));
+        ui.ctx().request_repaint();
+    }
+    line.double_clicked()
+}
+
+struct App {
+    control: Arc<Control>,
+    targets: Vec<Target>,
+    list_open: bool,
+    programs: Vec<Program>,
+    near_programs: bool,
+    /// Which of the two shortcuts is being changed.
+    choosing_shortcut: Option<usize>,
+    opened: Instant,
+    tidied: bool,
+}
+
+pub fn run() {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Kine")
+            .with_inner_size([400.0, 684.0])
+            .with_resizable(false)
+            .with_maximize_button(false)
+            .with_icon(icon()),
+        multisampling: 0,
+        depth_buffer: 0,
+        stencil_buffer: 0,
+        centered: true,
+        ..Default::default()
+    };
+    let _ = eframe::run_native("Kine", options, Box::new(|cc| Ok(Box::new(App::new(cc)))));
+}
+
+/// Made from assets/icon.png by tools/icon.py.
+fn icon() -> egui::IconData {
+    egui::IconData { rgba: include_bytes!("../assets/icon.rgba").to_vec(), width: 64, height: 64 }
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext) -> Self {
+        style(&cc.egui_ctx);
+        let settings = Settings::load();
+        let volumes = Arc::new(Volumes::default());
+        volumes.set(settings.game_volume / 100.0, settings.mic_volume / 100.0);
+        let targets = capture::targets();
+        let (wake, woken) = mpsc::channel();
+        let control = Arc::new(Control {
+            phase: Mutex::new(Phase::Ready),
+            target: Mutex::new(targets.first().cloned()),
+            volumes,
+            message: Default::default(),
+            saved: Default::default(),
+            stop: AtomicBool::new(false),
+            thread: Default::default(),
+            replay: Replay {
+                plan: Default::default(),
+                ring: Default::default(),
+                stop: AtomicBool::new(false),
+                wake,
+                note: Default::default(),
+                saving: AtomicBool::new(false),
+                thread: Default::default(),
+                save_thread: Default::default(),
+            },
+            closing: AtomicBool::new(false),
+            shortcut_taken: Default::default(),
+            shortcut_thread: AtomicU32::new(0),
+            window: AtomicIsize::new(own_window()),
+            ctx: cc.egui_ctx.clone(),
+            settings: Mutex::new(settings.clone()),
+        });
+        listen_for_shortcut(control.clone());
+        keep_replays(control.clone(), woken);
+        let (look, picked) = (control.clone(), control.clone());
+        tray::start(move || look.look(), move |pick| picked.picked(pick));
+
+        let me = control.clone();
+        thread::spawn(move || match recorder::rescue(&settings.folder) {
+            0 => {}
+            1 => me.say("Saved a recording that was cut off last time."),
+            n => me.say(format!("Saved {n} recordings that were cut off last time.")),
+        });
+        Self {
+            control,
+            targets,
+            list_open: false,
+            programs: Vec::new(),
+            near_programs: false,
+            choosing_shortcut: None,
+            opened: Instant::now(),
+            tidied: false,
+        }
+    }
+
+    /// The big button with the timer above it.
+    fn top(&mut self, ui: &mut egui::Ui) {
+        let phase = self.control.phase();
+        let seconds = if let Phase::Recording(since) = phase { since.elapsed().as_secs() } else { 0 };
+        let time = format!("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60);
+        let color = if matches!(phase, Phase::Recording(_)) { TEXT } else { DIM };
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(time).size(42.0).color(color));
+            ui.add_space(6.0);
+            let text = match phase {
+                Phase::Ready => "Record",
+                Phase::Starting => "Starting...",
+                Phase::Recording(_) => "Stop",
+                Phase::Saving => "Saving...",
+            };
+            let on = matches!(phase, Phase::Ready | Phase::Recording(_));
+            let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
+            let fill = if !on {
+                FIELD
+            } else if response.hovered() {
+                RED_LIT
+            } else {
+                RED
+            };
+            ui.painter().rect_filled(rect, 8.0, fill);
+            let font = egui::FontId::proportional(18.0);
+            let ink = if on { Color32::WHITE } else { DIM };
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, font, ink);
+            if on && response.clicked() {
+                self.control.toggle();
+            }
+        });
+    }
+
+    fn source(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("What to record").color(DIM));
+        let mut target = self.control.target.lock().unwrap();
+        let text = target.as_ref().map(|t| t.name.clone()).unwrap_or_else(|| "Pick a screen or window".into());
+        let open = list(ui, "source", text, |ui| {
+            for t in &self.targets {
+                let picked = target.as_ref().is_some_and(|now| now.handle == t.handle);
+                if ui.selectable_label(picked, &t.name).clicked() {
+                    *target = Some(t.clone());
+                }
+            }
+        });
+        drop(target);
+        if open && !self.list_open {
+            self.targets = capture::targets(); // windows opened since last time
+            ui.ctx().request_repaint();
+        }
+        self.list_open = open;
+    }
+
+    fn sound(&self, ui: &mut egui::Ui, name: &str, on: &mut bool, volume: &mut f32, ready: bool) {
+        ui.horizontal(|ui| {
+            // Which sounds to record is fixed once it runs, how loud is not.
+            ui.add_enabled_ui(ready, |ui| ui.add_sized([110.0, 24.0], Left(on, name)));
+            ui.add_enabled_ui(*on, |ui| {
+                ui.spacing_mut().slider_width = ui.available_width() - 56.0;
+                ui.add(egui::Slider::new(volume, 0.0..=200.0).show_value(false).step_by(1.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(format!("{volume:.0}%")).color(if *on { TEXT } else { DIM }));
+                });
+            });
+        });
+    }
+
+    /// Which programs to listen to.
+    fn sound_from(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
+        let from = &mut settings.sound_from;
+        let names: Vec<&str> = from.iter().map(|a| a.name.as_str()).collect();
+        let text = if names.is_empty() { "Everything".to_string() } else { names.join(", ") };
+        let near = row(ui, "Sound from", |ui| {
+            let list = combo(ui, "sound from", text).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            let shown = list.show_ui(ui, |ui| {
+                let mut everything = from.is_empty();
+                if ui.checkbox(&mut everything, "Everything").clicked() {
+                    from.clear();
+                }
+                for a in &self.programs {
+                    let mut on = from.iter().any(|b| b.exe == a.exe);
+                    if ui.checkbox(&mut on, &a.name).clicked() {
+                        from.retain(|b| b.exe != a.exe);
+                        if on {
+                            from.push(a.clone());
+                        }
+                    }
+                }
+            });
+            shown.inner.is_some() || shown.response.hovered()
+        });
+        // Look when the mouse gets there, so the list is complete (and tall enough) when it opens.
+        if near && !self.near_programs {
+            self.programs = apps::with_windows(&capture::targets());
+            // Those that are picked but not open stay in the list.
+            for a in &settings.sound_from {
+                if self.programs.iter().all(|p| p.exe != a.exe) {
+                    self.programs.push(a.clone());
+                }
+            }
+            ui.ctx().request_repaint();
+        }
+        self.near_programs = near;
+    }
+
+    fn frame_rate(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
+        row(ui, "Frame rate", |ui| {
+            list(ui, "frame rate", format!("{} fps", settings.fps), |ui| {
+                for fps in RATES {
+                    ui.selectable_value(&mut settings.fps, fps, format!("{fps} fps"));
+                }
+            })
+        });
+    }
+
+    fn replay(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
+        ui.horizontal(|ui| {
+            let mut on = settings.replay > 0;
+            if ui.add_sized([110.0, 24.0], Left(&mut on, "Replay")).clicked() {
+                settings.replay = if on { REPLAY } else { 0 };
+            }
+            let length = if on { settings.replay } else { REPLAY };
+            let text = REPLAYS.iter().find(|r| r.0 == length).map_or("", |r| r.1);
+            ui.label(RichText::new(text).color(if on { TEXT } else { DIM }));
+            let can = on && !self.control.replay.saving.load(Ordering::Relaxed);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_enabled_ui(can, |ui| {
+                    if ui.add_sized([70.0, 28.0], egui::Button::new("Save")).clicked() {
+                        self.control.save_replay();
+                    }
+                });
+            });
+        });
+        let note = self.control.replay.note.lock().unwrap().clone();
+        if settings.replay > 0 && !note.is_empty() {
+            ui.label(RichText::new(note).color(DIM));
+        }
+    }
+
+    fn shortcut(&mut self, ui: &mut egui::Ui, which: usize, name: &str, shortcut: &mut Shortcut) {
+        let choosing = self.choosing_shortcut == Some(which);
+        row(ui, name, |ui| {
+            let text = if choosing { "Press the new keys...".to_string() } else { shortcut.name() };
+            if ui.add_sized([ui.available_width(), 28.0], egui::Button::new(text)).clicked() {
+                self.choosing_shortcut = if choosing { None } else { Some(which) };
+            }
+        });
+        if choosing {
+            let pressed = ui.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
+                    _ => None,
+                })
+            });
+            if let Some((key, held)) = pressed {
+                if key == egui::Key::Escape {
+                    self.choosing_shortcut = None;
+                } else if let Some(key) = windows_key(key, held.ctrl || held.alt) {
+                    *shortcut = Shortcut { ctrl: held.ctrl, alt: held.alt, shift: held.shift, key };
+                    self.choosing_shortcut = None;
+                }
+            }
+        } else if self.control.shortcut_taken[which].load(Ordering::Relaxed) {
+            ui.label(RichText::new("Another program uses that shortcut. Click it to pick another.").color(RED_LIT));
+        }
+    }
+
+    /// The line at the bottom. When it names a recording, a double-click shows the file.
+    fn message(&mut self, ui: &mut egui::Ui) {
+        let text = self.control.message.lock().unwrap().clone();
+        let saved = self.control.saved.lock().unwrap().clone();
+        let Some(file) = saved else {
+            ui.label(RichText::new(text).color(DIM));
+            return;
+        };
+        if saved_line(ui, &text) {
+            if file.exists() {
+                thread::spawn(move || show_file(&file));
+            } else {
+                self.control.say("That recording was moved or deleted.");
+            }
+        }
+    }
+
+    fn folder(&mut self, ui: &mut egui::Ui, folder: &Path) {
+        ui.label(RichText::new("Save to").color(DIM));
+        ui.horizontal(|ui| {
+            let width = ui.available_width() - 2.0 * (70.0 + ui.spacing().item_spacing.x);
+            let text = egui::Label::new(folder.display().to_string()).truncate();
+            ui.scope(|ui| {
+                ui.set_width(width);
+                ui.add(text);
+            });
+            if ui.add_sized([70.0, 28.0], egui::Button::new("Change")).clicked() {
+                pick_folder(self.control.clone());
+            }
+            if ui.add_sized([70.0, 28.0], egui::Button::new("Open")).clicked() {
+                open_folder(folder);
+            }
+        });
+    }
+}
+
+/// A name on the left and something to set on the right.
+fn row<R>(ui: &mut egui::Ui, name: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.horizontal(|ui| {
+        ui.add_sized([110.0, 24.0], LeftLabel(name));
+        add(ui)
+    })
+    .inner
+}
+
+/// A list to pick from, as wide as the space it gets. True while it is open.
+fn list(ui: &mut egui::Ui, id: &str, text: String, add: impl FnOnce(&mut egui::Ui)) -> bool {
+    combo(ui, id, text).show_ui(ui, add).inner.is_some()
+}
+
+fn combo(ui: &egui::Ui, id: &str, text: String) -> egui::ComboBox<'static> {
+    egui::ComboBox::from_id_salt(id).width(ui.available_width()).height(300.0).truncate().selected_text(text)
+}
+
+/// Function keys work alone. Letters and digits need Ctrl or Alt, or you could not type them any more.
+fn windows_key(key: egui::Key, held: bool) -> Option<u32> {
+    let name = key.name();
+    if let Some(n) = name.strip_prefix('F').and_then(|n| n.parse::<u32>().ok()) {
+        return (1..=24).contains(&n).then_some(111 + n);
+    }
+    let one = name.len() == 1 && name.as_bytes()[0].is_ascii_alphanumeric();
+    (held && one).then(|| name.as_bytes()[0].to_ascii_uppercase() as u32)
+}
+
+/// A checkbox and a label that keep to the left of the space they get.
+struct Left<'a>(&'a mut bool, &'a str);
+
+impl egui::Widget for Left<'_> {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.checkbox(self.0, self.1)
+        })
+        .inner
+    }
+}
+
+struct LeftLabel<'a>(&'a str);
+
+impl egui::Widget for LeftLabel<'_> {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new(self.0).color(DIM))
+        })
+        .inner
+    }
+}
+
+impl eframe::App for App {
+    // This also runs while the window is minimised.
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        // The X only puts the window away. Quit is in the menu of the icon by the clock.
+        if ctx.input(|i| i.viewport().close_requested()) && tray::shown() && !self.control.window().is_invalid() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.control.hide();
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        let ready = self.control.phase() == Phase::Ready;
+        let before = self.control.settings.lock().unwrap().clone();
+        let mut settings = before.clone();
+
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(BACK).inner_margin(20)).show(ui, |ui| {
+            self.top(ui);
+            ui.add_space(14.0);
+            ui.add_enabled_ui(ready, |ui| self.source(ui));
+            ui.add_space(10.0);
+            self.sound(ui, "Sound", &mut settings.game, &mut settings.game_volume, ready);
+            ui.add_enabled_ui(ready && settings.game, |ui| self.sound_from(ui, &mut settings));
+            self.sound(ui, "Mic", &mut settings.mic, &mut settings.mic_volume, ready);
+            ui.add_enabled_ui(ready && settings.mic, |ui| {
+                row(ui, "", |ui| ui.checkbox(&mut settings.clean_mic, "Noise suppression"))
+            });
+            ui.add_space(10.0);
+            ui.add_enabled_ui(ready, |ui| self.frame_rate(ui, &mut settings));
+            ui.add_enabled_ui(ready, |ui| self.shortcut(ui, 0, "Record shortcut", &mut settings.shortcut));
+            ui.add_space(10.0);
+            self.replay(ui, &mut settings);
+            ui.add_enabled_ui(ready && settings.replay > 0, |ui| {
+                self.shortcut(ui, 1, "Replay shortcut", &mut settings.replay_shortcut)
+            });
+            ui.add_space(10.0);
+            ui.add_enabled_ui(ready, |ui| self.folder(ui, &before.folder));
+            ui.add_space(8.0);
+            self.message(ui);
+        });
+
+        if settings != before {
+            self.control.volumes.set(settings.game_volume / 100.0, settings.mic_volume / 100.0);
+            // Two shortcuts can't be the same keys, the one that was there first keeps them.
+            if settings.shortcut == settings.replay_shortcut {
+                settings.shortcut = before.shortcut;
+                settings.replay_shortcut = before.replay_shortcut;
+                self.control.say("That shortcut is already used by Kine.");
+            }
+            let keys = |s: &Settings| (s.shortcut, s.replay_shortcut, s.replay > 0);
+            let new_shortcut = keys(&settings) != keys(&before);
+            {
+                let mut now = self.control.settings.lock().unwrap();
+                let folder = now.folder.clone(); // the folder window may have changed it meanwhile
+                *now = Settings { folder, ..settings };
+                now.save();
+            }
+            if new_shortcut {
+                self.control.refresh_shortcut();
+            }
+        }
+
+        self.control.refresh_replay();
+
+        // Draw again only when something changes: on the next second while recording.
+        if let Phase::Recording(since) = self.control.phase() {
+            let into = since.elapsed().subsec_millis() as u64;
+            ui.ctx().request_repaint_after(Duration::from_millis(1005 - into));
+        }
+        if !self.tidied {
+            let age = self.opened.elapsed();
+            if age > Duration::from_secs(2) {
+                self.tidied = true;
+                give_memory_back();
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(2050) - age);
+            }
+        }
+    }
+
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.control.hide(); // or it looks frozen until the recording is saved
+        tray::remove();
+        self.control.finish();
+    }
+}
+
+fn style(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::empty();
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+        fonts.font_data.insert("segoe".into(), Arc::new(egui::FontData::from_owned(bytes)));
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts.families.insert(family, vec!["segoe".into()]);
+        }
+    }
+    ctx.set_fonts(fonts);
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.all_styles_mut(|s| {
+        for font in s.text_styles.values_mut() {
+            font.size = 14.0;
+        }
+        s.spacing.item_spacing = vec2(8.0, 8.0);
+        s.spacing.button_padding = vec2(10.0, 5.0);
+        s.spacing.interact_size.y = 26.0;
+        s.interaction.selectable_labels = false;
+        let v = &mut s.visuals;
+        v.panel_fill = BACK;
+        v.window_fill = FIELD;
+        v.window_stroke = Stroke::new(1.0, FIELD_LIT);
+        v.extreme_bg_color = FIELD;
+        v.selection.bg_fill = BLUE;
+        v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+        v.slider_trailing_fill = true;
+        for (w, fill) in [
+            (&mut v.widgets.noninteractive, BACK),
+            (&mut v.widgets.inactive, FIELD),
+            (&mut v.widgets.hovered, FIELD_LIT),
+            (&mut v.widgets.active, FIELD_LIT),
+            (&mut v.widgets.open, FIELD_LIT),
+        ] {
+            w.bg_fill = fill;
+            w.weak_bg_fill = fill;
+            w.bg_stroke = Stroke::NONE;
+            w.fg_stroke = Stroke::new(1.5, TEXT);
+            w.corner_radius = CornerRadius::same(6);
+            w.expansion = 0.0;
+        }
+        v.widgets.inactive.bg_fill = Color32::from_rgb(70, 74, 85); // slider rail and handle
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Clicks on the line at these times (in seconds), and counts the double-clicks it noticed.
+    fn click_at(times: &[f64]) -> usize {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let mut noticed = 0;
+        let mut frame = |time: f64, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 100.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                noticed += saved_line(ui, "Saved 2026-12-29 22-56-49.mp4 (2 MB)") as usize;
+            });
+            output.textures_delta.clear(); // nothing gets drawn here
+        };
+        let pos = egui::pos2(60.0, 10.0);
+        frame(0.0, vec![]);
+        frame(0.1, vec![egui::Event::PointerMoved(pos)]);
+        for t in times {
+            for (pressed, later) in [(true, 0.0), (false, 0.05)] {
+                let button = egui::PointerButton::Primary;
+                frame(t + later, vec![egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() }]);
+            }
+        }
+        noticed
+    }
+
+    #[test]
+    fn only_a_double_click_shows_the_file() {
+        assert_eq!(click_at(&[1.0]), 0);
+        assert_eq!(click_at(&[1.0, 3.0]), 0);
+        assert_eq!(click_at(&[1.0, 1.2]), 1);
+    }
+}
