@@ -159,17 +159,18 @@ unsafe extern "system" fn answer(window: HWND, msg: u32, wparam: WPARAM, lparam:
 }
 
 /// Kine's picture in a small size, with a red dot while recording.
-fn icon(size: usize, recording: bool) -> Result<HICON> {
-    let big = include_bytes!("../assets/icon.rgba"); // 64 x 64
+pub fn icon(size: usize, recording: bool) -> Result<HICON> {
+    let big = crate::icon::pixels();
+    const BIG: usize = crate::icon::SIZE;
     let mut pixels = Vec::with_capacity(size * size * 4);
     for y in 0..size {
         for x in 0..size {
             // The average of what this pixel covers. See-through pixels have no say in the colour.
             let (mut sum, mut count) = ([0u32; 4], 0);
-            let range = |i: usize| i * 64 / size..((i + 1) * 64).div_ceil(size);
+            let range = |i: usize| i * BIG / size..((i + 1) * BIG).div_ceil(size);
             for by in range(y) {
                 for bx in range(x) {
-                    let p = &big[(by * 64 + bx) * 4..][..4];
+                    let p = &big[(by * BIG + bx) * 4..][..4];
                     let alpha = p[3] as u32;
                     for c in 0..3 {
                         sum[c] += p[c] as u32 * alpha;
