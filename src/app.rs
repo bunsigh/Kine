@@ -97,6 +97,8 @@ struct Control {
     target: Mutex<Option<Target>>,
     volumes: Arc<Volumes>,
     message: Mutex<String>,
+    /// Since when it says that there is no update.
+    no_update: Mutex<Option<Instant>>,
     /// The recording the message is about, if it is about one.
     saved: Mutex<Option<PathBuf>>,
     stop: AtomicBool,
@@ -263,6 +265,9 @@ impl Control {
             Ok(_) => String::new(),
             Err(e) => e.clone(),
         };
+        if asked && found == Ok(None) {
+            *self.no_update.lock().unwrap() = Some(Instant::now());
+        }
         self.set_update(found.ok().flatten().map_or(Update::None, Update::Found));
         if asked {
             self.say(text);
@@ -648,6 +653,7 @@ impl App {
             target: Mutex::new(targets.first().cloned()),
             volumes,
             message: Default::default(),
+            no_update: Default::default(),
             saved: Default::default(),
             stop: AtomicBool::new(false),
             thread: Default::default(),
@@ -1134,6 +1140,29 @@ impl App {
         }
     }
 
+    /// Pops up for a moment when somebody looked for an update and there is none.
+    fn no_update(&self, ctx: &egui::Context) {
+        const SHOWN: f32 = 2.5;
+        const FADE: f32 = 0.15;
+        let mut since = self.control.no_update.lock().unwrap();
+        let Some(passed) = since.map(|s| s.elapsed().as_secs_f32()) else { return };
+        if passed >= SHOWN {
+            *since = None;
+            return;
+        }
+        let left = SHOWN - passed;
+        let place = egui::Area::new(egui::Id::unique("no update")).order(egui::Order::Foreground).interactable(false);
+        place.anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -96.0)).show(ctx, |ui| {
+            ui.set_opacity((passed / FADE).min(left / FADE).min(1.0));
+            egui::Frame::popup(ui.style()).inner_margin(egui::Margin::symmetric(16, 9)).show(ui, |ui| {
+                ui.add(egui::Label::new("No updates found").extend());
+            });
+        });
+        // Only draws all the time while it fades.
+        let wait = if passed < FADE || left <= FADE { 0.0 } else { left - FADE };
+        ctx.request_repaint_after(Duration::from_secs_f32(wait));
+    }
+
     /// The bar at the bottom: what just happened, and which Kine this is.
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
@@ -1298,6 +1327,8 @@ impl eframe::App for App {
                 }
             }
         });
+
+        self.no_update(ui.ctx());
 
         if settings != before {
             self.control.volumes.set(settings.game_volume / 100.0, settings.mic_volume / 100.0);
