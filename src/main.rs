@@ -10,15 +10,24 @@ mod replay;
 mod settings;
 mod startup;
 mod tray;
+mod update;
 mod video;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
+
+/// As long as this exists, no second Kine opens.
+static ONLY_ONE: AtomicIsize = AtomicIsize::new(0);
+
+/// Makes room for a new Kine, right before this one closes.
+pub fn make_room() {
+    let _ = unsafe { CloseHandle(HANDLE(ONLY_ONE.load(Ordering::Relaxed) as _)) };
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -28,8 +37,10 @@ fn main() {
     let quiet = args.first().is_some_and(|a| a == startup::QUIET);
     unsafe {
         // Opening it twice shows the one that is already open.
-        let _keep = CreateMutexW(None, false, w!("Kine is open"));
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        let only_one = CreateMutexW(None, false, w!("Kine is open"));
+        let already = GetLastError() == ERROR_ALREADY_EXISTS;
+        ONLY_ONE.store(only_one.unwrap_or_default().0 as isize, Ordering::Relaxed);
+        if already {
             if !quiet && let Ok(window) = FindWindowW(w!("Window Class"), w!("Kine")) {
                 let _ = ShowWindow(window, SW_RESTORE); // also when it is only in the tray
                 let _ = SetForegroundWindow(window);
@@ -37,13 +48,22 @@ fn main() {
             return;
         }
     }
-    app::run(quiet);
+    app::run(quiet, args.first().is_some_and(|a| a == update::UPDATED));
 }
 
 /// Records without a window:
 /// --test <seconds> <folder> <screen, or part of a window's title> [mic, or cleanmic] [fps=120] [app=Some.exe,Other.exe] [replay=30] [dot]
 /// With replay, it saves the last so many seconds at the end.
 fn test(args: &[String]) {
+    if args.first().is_some_and(|a| a == "update") {
+        // Looks for a new version and downloads it, but changes nothing.
+        let found = update::look();
+        println!("this is {}, found {found:?}", update::VERSION);
+        if let Ok(Some(release)) = found {
+            println!("{:?}", update::download(&release, |_| {}).map(|f| f.len()));
+        }
+        return;
+    }
     let [seconds, folder, wanted, rest @ ..] = args else { return println!("missing something") };
     if seconds == "rescue" {
         return println!("rescued {}", recorder::rescue(folder.as_ref()));
