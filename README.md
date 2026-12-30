@@ -1,6 +1,6 @@
 <p align="center"><img src="assets/icon.png" width="110" alt=""></p>
 <h1 align="center">Kine</h1>
-<p align="center">A small and simple screen recorder for Windows.</p>
+<p align="center">A small and simple open source screen recorder for Windows.</p>
 <p align="center"><img src="assets/window.png" width="330" alt="Recording in Kine"> <img src="assets/settings.png" width="330" alt="The settings"></p>
 
 ## What it does
