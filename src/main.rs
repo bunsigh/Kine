@@ -5,10 +5,12 @@ mod apps;
 mod audio;
 mod capture;
 mod dot;
+mod icon;
 mod recorder;
 mod replay;
 mod settings;
 mod startup;
+mod theme;
 mod tray;
 mod update;
 mod video;
@@ -71,18 +73,9 @@ fn test(args: &[String]) {
     if seconds == "clean" {
         // Takes the noise out of a file of 48000 Hz mono 32 bit samples: --test clean <from> <to>
         let raw = std::fs::read(folder).unwrap();
-        let raw: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
-        let (mut cleaner, mut out, mut at) = (audio::Cleaner::new().unwrap(), Vec::new(), 0);
-        while at < raw.len() {
-            let mut block = [[0.0; 2]; 1024];
-            cleaner.read(at as i64, &mut block, |from, piece| {
-                for (i, p) in piece.iter_mut().enumerate() {
-                    *p = [raw.get(from as usize + i).copied().unwrap_or(0.0); 2];
-                }
-            });
-            out.extend(block.iter().flat_map(|s| s[0].to_le_bytes()));
-            at += block.len();
-        }
+        let raw = raw.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap()));
+        let mut out = Vec::new();
+        audio::Cleaner::new().unwrap().clean(raw, |clean| out.extend(clean.iter().flat_map(|s| s.to_le_bytes())));
         return println!("{:?}", std::fs::write(wanted, out));
     }
     if seconds == "show" {
