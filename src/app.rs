@@ -23,7 +23,7 @@ use crate::dot;
 use crate::icon;
 use crate::recorder::{self, Job, Volumes};
 use crate::replay::Ring;
-use crate::settings::{RATE_LIMITS, RATES, REPLAY_LIMITS, REPLAYS, Settings, Shortcut};
+use crate::settings::{RATE_LIMITS, REPLAY_LIMITS, Settings, Shortcut};
 use crate::startup;
 use crate::theme::{self, Colours, OWN, THEMES, now as colours};
 use crate::tray::{self, Look, Pick};
@@ -603,8 +603,6 @@ struct App {
     near_programs: bool,
     /// The number that is being typed, and what it is for.
     typing: Option<(&'static str, String)>,
-    /// Its box is new, and should be ready to type in.
-    fresh: bool,
     opened: Instant,
     tidied: bool,
 }
@@ -712,7 +710,6 @@ impl App {
             programs: Vec::new(),
             near_programs: false,
             typing: None,
-            fresh: false,
             opened: Instant::now(),
             tidied: false,
         }
@@ -872,57 +869,23 @@ impl App {
     }
 
     fn frame_rate(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
-        settings.fps = self.number(ui, "Frame rate", settings.fps as u32, &RATES, RATE_LIMITS, "fps") as i64;
+        settings.fps = self.number(ui, "Frame rate", settings.fps as u32, RATE_LIMITS, "fps") as i64;
     }
 
-    /// A list with the usual numbers, and a box to type any other one.
-    fn number(
-        &mut self,
-        ui: &mut egui::Ui,
-        name: &'static str,
-        mut now: u32,
-        usual: &[(u32, &str)],
-        (least, most): (u32, u32),
-        unit: &str,
-    ) -> u32 {
+    /// A box to type a number in.
+    fn number(&mut self, ui: &mut egui::Ui, name: &'static str, now: u32, (least, most): (u32, u32), unit: &str) -> u32 {
         row(ui, name, |ui| {
             let typed = self.typing.take_if(|t| t.0 == name).map(|t| t.1);
-            let known = usual.iter().find(|u| u.0 == now).filter(|_| typed.is_none());
-            let id = egui::Id::unique(name);
-            let (box_width, unit_width) = (56.0, 24.0);
-            let gap = ui.spacing().item_spacing.x;
-            let width = ui.available_width() - if known.is_some() { 0.0 } else { box_width + unit_width + 2.0 * gap };
-            let mut start = false;
-            combo(ui, name, known.map_or("Custom", |u| u.1).into()).width(width).show_ui(ui, |ui| {
-                for u in usual {
-                    if ui.selectable_label(known.is_some_and(|k| k.0 == u.0), u.1).clicked() {
-                        now = u.0;
-                    }
-                }
-                start = ui.selectable_label(known.is_none(), "Custom").clicked();
-            });
-            if start {
-                self.typing = Some((name, now.to_string()));
-                self.fresh = true;
-                return;
-            }
-            if known.is_some() {
-                return;
-            }
-
             let typing = typed.is_some();
             let mut text = typed.unwrap_or_else(|| now.to_string());
-            let edit = egui::TextEdit::singleline(&mut text).id(id).char_limit(4);
-            let field = ui.add_sized([box_width, 27.0], edit.align(egui::Align2::CENTER_CENTER).margin(vec2(4.0, 0.0)));
-            ui.add_sized([unit_width, 24.0], LeftLabel(unit));
-            let fresh = typing && std::mem::take(&mut self.fresh);
-            if fresh {
-                field.request_focus();
-            }
-            if fresh || field.gained_focus() {
+            let id = egui::Id::unique(name);
+            let edit = egui::TextEdit::singleline(&mut text).id(id).char_limit(4).margin(vec2(4.0, 0.0));
+            let field = ui.add_sized([70.0, 27.0], edit.align(egui::Align2::CENTER_CENTER));
+            ui.label(RichText::new(unit).color(colours().dim));
+            if field.gained_focus() {
                 let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
-                let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.len()));
-                state.cursor.set_char_range(Some(all));
+                let place = egui::text::CCursor::new;
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::two(place(0), place(text.len()))));
                 state.store(ui.ctx(), id);
             }
             if field.has_focus() {
@@ -930,16 +893,16 @@ impl App {
                 ui.painter().rect_stroke(field.rect, ui.visuals().widgets.active.corner_radius, line, egui::StrokeKind::Inside);
             }
             text.retain(|c| c.is_ascii_digit());
-            // Not while typing, or a replay would lose all but the last second on the way to "15".
+            // Not while typing, or a replay would lose all but the last seconds on the way to "150".
             let away = ui.input(|i| i.pointer.any_pressed()) && !field.hovered();
             if field.has_focus() && !away {
                 self.typing = Some((name, text));
             } else if typing && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                now = text.parse().map_or(now, |n: u32| n.clamp(least, most));
                 ui.memory_mut(|m| m.surrender_focus(id));
+                return text.parse().map_or(now, |n: u32| n.clamp(least, most));
             }
-        });
-        now
+            now
+        })
     }
 
     fn replay(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
@@ -966,7 +929,7 @@ impl App {
 
     fn replay_length(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
         let length = settings.replay_length;
-        settings.replay_length = self.number(ui, "Replay length", length, &REPLAYS, REPLAY_LIMITS, "sec");
+        settings.replay_length = self.number(ui, "Replay length", length, REPLAY_LIMITS, "seconds");
         if settings.replay > 0 {
             settings.replay = settings.replay_length;
         }
@@ -1190,7 +1153,7 @@ fn heading(ui: &mut egui::Ui, text: &str) {
 }
 
 fn length_name(seconds: u32) -> String {
-    REPLAYS.iter().find(|r| r.0 == seconds).map_or_else(|| format!("Last {seconds} seconds"), |r| r.1.into())
+    format!("Last {seconds} seconds")
 }
 
 fn stay_on_top(ctx: &egui::Context, on: bool) {
