@@ -55,6 +55,7 @@ Instead of `screen`, you can write part of a window's title. Add any of these at
 | `mic` or `cleanmic` | Records the mic, without or with noise suppression |
 | `app=Some.exe,Other.exe` | Only records the sound of those programs |
 | `replay=30` | Tests a replay of 30 seconds instead |
+| `dot` | Shows the red dot |
 
 `Kine.exe --test clean from.raw to.raw` runs the noise suppression on a sound file (48 kHz, mono, 32-bit float)
 without playing anything.

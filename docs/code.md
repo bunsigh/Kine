@@ -3,7 +3,7 @@
 | Folder | What's in it |
 | --- | --- |
 | `src` | Kine itself |
-| `assets` | The icon and the picture on the front page |
+| `assets` | The icon and the pictures on the front page |
 | `tools` | Small helpers for building Kine and making its icon |
 | `licences` | Licences of other people's work inside Kine |
 
@@ -14,7 +14,9 @@
 | `main.rs` | Starts Kine, and the tests without a window |
 | `app.rs` | The window and the shortcuts |
 | `tray.rs` | The icon by the clock and its menu |
+| `dot.rs` | The red dot on the screen while recording |
 | `settings.rs` | What Kine remembers |
+| `startup.rs` | Opening Kine together with Windows |
 | `recorder.rs` | Runs one recording from start to saved file |
 | `capture.rs` | Gets pictures from Windows |
 | `audio.rs` | Listens to the PC and the mic, and keeps the sound in sync |
