@@ -173,7 +173,7 @@ impl Writer {
             allocator.SetDirectXManager(&manager)?;
             let a = attributes()?;
             a.SetUINT32(&MF_SA_D3D11_BINDFLAGS, (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32)?;
-            allocator.InitializeSampleAllocatorEx(4, fps as u32 / 3, &a, &input)?;
+            allocator.InitializeSampleAllocatorEx(4, (fps as u32 / 3).max(8), &a, &input)?;
 
             writer.BeginWriting()?;
             Ok(Self { writer, allocator, painter: Painter::new(device, size)?, video, audio, fps, last: None })
