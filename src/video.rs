@@ -106,7 +106,12 @@ pub struct Writer {
     video: u32,
     audio: Option<u32>,
     fps: i64,
+    /// The last frame, for when nothing changed.
+    last: Option<IMFSample>,
 }
+
+/// On a frame that shows the same as the one before: that one. Keeps its memory from being used again too early.
+const SAME_AS: GUID = GUID::from_u128(0x6b1f0d5e_2c1a_4c39_9d0e_5a7c8f3b2e41);
 
 impl Writer {
     pub fn new(device: &ID3D11Device, out: &Output, size: (u32, u32), fps: i64, sound: bool) -> Result<Self> {
@@ -171,7 +176,7 @@ impl Writer {
             allocator.InitializeSampleAllocatorEx(4, fps as u32 / 3, &a, &input)?;
 
             writer.BeginWriting()?;
-            Ok(Self { writer, allocator, painter: Painter::new(device, size)?, video, audio, fps })
+            Ok(Self { writer, allocator, painter: Painter::new(device, size)?, video, audio, fps, last: None })
         }
     }
 
@@ -199,17 +204,28 @@ impl Writer {
         }
     }
 
-    /// Writes one frame. Returns false if the encoder is too far behind and the frame was skipped.
-    pub fn picture(&mut self, picture: &Picture, n: i64) -> Result<bool> {
+    /// Writes one frame. `new` is false when the picture is the same as last time, which saves most of the work.
+    /// Returns false if the encoder is too far behind and the frame was skipped.
+    pub fn picture(&mut self, picture: &Picture, new: bool, n: i64) -> Result<bool> {
         unsafe {
-            let sample = match self.allocator.AllocateSample() {
-                Ok(s) => s,
-                Err(e) if e.code() == MF_E_SAMPLEALLOCATOR_EMPTY => return Ok(false),
-                Err(e) => return Err(e),
+            let sample = if let Some(last) = self.last.as_ref().filter(|_| !new) {
+                let sample = MFCreateSample()?;
+                sample.AddBuffer(&last.GetBufferByIndex(0)?)?;
+                sample.SetUnknown(&SAME_AS, last)?;
+                sample
+            } else {
+                self.last = None;
+                let sample = match self.allocator.AllocateSample() {
+                    Ok(s) => s,
+                    Err(e) if e.code() == MF_E_SAMPLEALLOCATOR_EMPTY => return Ok(false),
+                    Err(e) => return Err(e),
+                };
+                let buffer = sample.GetBufferByIndex(0)?;
+                self.painter.paint(picture, &buffer.cast()?)?;
+                buffer.SetCurrentLength(buffer.cast::<IMF2DBuffer>()?.GetContiguousLength()?)?;
+                self.last = Some(sample.clone());
+                sample
             };
-            let buffer = sample.GetBufferByIndex(0)?;
-            self.painter.paint(picture, &buffer.cast()?)?;
-            buffer.SetCurrentLength(buffer.cast::<IMF2DBuffer>()?.GetContiguousLength()?)?;
             let time = frame_time(n, self.fps);
             sample.SetSampleTime(time)?;
             sample.SetSampleDuration(frame_time(n + 1, self.fps) - time)?;
