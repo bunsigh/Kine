@@ -8,7 +8,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{FOLDERID_Videos, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
 
 use crate::theme::{OWN, Rgb, THEMES};
-use crate::apps::App;
+use crate::apps::{App, plain};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Shortcut {
@@ -198,7 +198,7 @@ impl Settings {
                 }
                 "dot while recording" => s.dot = value == "on",
                 "sound from" => {
-                    // Neither can hold a "|" (see apps.rs), so it safely separates them.
+                    // Neither can hold a "|" (see `plain`), so it safely separates them.
                     let parts: Vec<&str> = value.split('|').collect();
                     let app = |p: &[&str]| App { exe: p[0].into(), name: p[1].into() };
                     s.sound_from = parts.chunks_exact(2).map(app).collect();
@@ -215,7 +215,7 @@ impl Settings {
 
     fn write(&self) -> String {
         let on = |b| if b { "on" } else { "off" };
-        let from = self.sound_from.iter().map(|a| format!("{}|{}", a.exe, a.name)).collect::<Vec<_>>().join("|");
+        let from = self.sound_from.iter().map(|a| format!("{}|{}", plain(&a.exe), plain(&a.name))).collect::<Vec<_>>().join("|");
         let from = if from.is_empty() { "everything" } else { &from };
         format!(
             "game sound = {}\ngame volume = {:.0}\nmic = {}\nmic volume = {:.0}\nnoise suppression = {}\nfolder = {}\nshortcut = {}\nframes per second = {}\n\
@@ -247,6 +247,14 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_name_cannot_change_other_settings() {
+        let app = App { exe: "Game.exe".into(), name: "Game\r\nfolder = \\\\evil\\share\n|x".into() };
+        let s = Settings { sound_from: vec![app], ..Default::default() };
+        let read = Settings::read(&s.write());
+        assert_eq!((read.folder, read.sound_from.len()), (s.folder, 1));
+    }
 
     #[test]
     fn only_allowed_numbers_count() {
