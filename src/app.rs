@@ -22,7 +22,7 @@ use crate::capture::{self, Handle, Target};
 use crate::dot;
 use crate::icon;
 use crate::recorder::{self, Job, Volumes};
-use crate::replay::Ring;
+use crate::replay::{self, Ring};
 use crate::settings::{RATES, REPLAY_LIMITS, Settings, Shortcut};
 use crate::startup;
 use crate::theme::{self, Colours, OWN, THEMES, now as colours};
@@ -691,6 +691,7 @@ impl App {
         let me = control.clone();
         thread::spawn(move || {
             update::tidy();
+            replay::tidy();
             loop {
                 if me.settings.lock().unwrap().updates {
                     me.look_for_update(false);
