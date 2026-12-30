@@ -37,10 +37,7 @@ Windows may warn you the first time, because Kine isn't signed. Click **More inf
 
 You can also [build it yourself](docs/building.md).
 
-## More
-
-- [Building Kine](docs/building.md)
-- [How the code is organized](docs/code.md)
+## The name
 
 Kine is short for kinescope, the old way of recording live TV by filming the screen.
 
