@@ -94,7 +94,7 @@ pub struct Settings {
     pub own_theme: [Rgb; 3],
 }
 
-pub const RATE_LIMITS: (u32, u32) = (10, 120);
+pub const RATES: [i64; 5] = [15, 30, 60, 90, 120];
 /// In seconds. At 1080p the longest one takes about 4 GB while it is on.
 pub const REPLAY_LIMITS: (u32, u32) = (5, 1200);
 
@@ -181,7 +181,7 @@ impl Settings {
                 "shortcut" => s.shortcut = Shortcut::read(value).unwrap_or(s.shortcut),
                 "replay shortcut" => s.replay_shortcut = Shortcut::read(value).unwrap_or(s.replay_shortcut),
                 "frames per second" => {
-                    s.fps = number(value, RATE_LIMITS).map_or(s.fps, i64::from);
+                    s.fps = value.parse().ok().filter(|n| RATES.contains(n)).unwrap_or(s.fps);
                 }
                 "replay" => on = Some(value == "on"),
                 "replay seconds" => {
@@ -249,14 +249,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn numbers_stay_inside_the_limits() {
+    fn only_allowed_numbers_count() {
         let read = |fps: &str, seconds: &str| {
             let s = Settings::read(&format!("frames per second = {fps}\nreplay = on\nreplay seconds = {seconds}"));
             (s.fps, s.replay)
         };
-        assert_eq!(read("75", "45"), (75, 45));
-        assert_eq!(read("10", "1200"), (10, 1200));
-        assert_eq!(read("121", "1201"), (60, 30));
+        assert_eq!(read("15", "45"), (15, 45));
+        assert_eq!(read("90", "1200"), (90, 1200));
+        assert_eq!(read("75", "1201"), (60, 30));
         assert_eq!(read("fast", "4"), (60, 30));
     }
 
