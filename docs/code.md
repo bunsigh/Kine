@@ -13,6 +13,8 @@
 | --- | --- |
 | `main.rs` | Starts Kine, and the tests without a window |
 | `app.rs` | The window and the shortcuts |
+| `theme.rs` | The themes and their colours |
+| `icon.rs` | Kine's picture, or your own one |
 | `tray.rs` | The icon by the clock and its menu |
 | `dot.rs` | The red dot on the screen while recording |
 | `settings.rs` | What Kine remembers |
