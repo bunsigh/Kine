@@ -37,6 +37,8 @@ You need Windows, [Rust](https://rustup.rs) and [Git](https://git-scm.com). You 
 Kine is now at `target/release/Kine.exe`. It's one file and needs nothing else, so you can put it anywhere.
 Its settings go in a `settings.txt` next to it.
 
+To find your way in the code, see [how the code is organized](code.md).
+
 ## Testing
 
 `cargo test` runs the tests. One of them shows Kine's icon by the clock for a moment.
