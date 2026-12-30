@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Sense, Stroke, vec2};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, SetProcessWorkingSetSize};
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
@@ -18,19 +19,23 @@ use windows::core::{BOOL, HSTRING, w};
 use crate::apps::{self, App as Program};
 use crate::audio::{self, Source};
 use crate::capture::{self, Handle, Target};
+use crate::dot;
 use crate::recorder::{self, Job, Volumes};
 use crate::replay::Ring;
-use crate::settings::{RATES, REPLAY, REPLAYS, Settings, Shortcut};
+use crate::settings::{RATES, REPLAYS, Settings, Shortcut};
+use crate::startup;
 use crate::tray::{self, Look, Pick};
 
-const BACK: Color32 = Color32::from_rgb(24, 25, 29);
-const FIELD: Color32 = Color32::from_rgb(38, 40, 46);
-const FIELD_LIT: Color32 = Color32::from_rgb(50, 53, 61);
+const BACK: Color32 = Color32::from_rgb(12, 12, 14);
+const CARD: Color32 = Color32::from_rgb(25, 25, 27);
+const EDGE: Color32 = Color32::from_rgb(49, 49, 52);
+const FIELD: Color32 = Color32::from_rgb(35, 35, 38);
+const FIELD_LIT: Color32 = Color32::from_rgb(48, 48, 52);
 const TEXT: Color32 = Color32::from_rgb(232, 233, 237);
-const DIM: Color32 = Color32::from_rgb(150, 153, 163);
-const BLUE: Color32 = Color32::from_rgb(92, 140, 220);
+const DIM: Color32 = Color32::from_rgb(145, 146, 152);
 const RED: Color32 = Color32::from_rgb(214, 52, 64);
 const RED_LIT: Color32 = Color32::from_rgb(230, 72, 84);
+const RED_DARK: Color32 = Color32::from_rgb(78, 26, 32);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
@@ -109,6 +114,7 @@ impl Control {
 
     fn set_phase(&self, phase: Phase) {
         *self.phase.lock().unwrap() = phase;
+        self.refresh_dot();
         self.ctx.request_repaint();
         tray::refresh();
     }
@@ -125,6 +131,13 @@ impl Control {
         let note = note.map(|n| format!("\n{n}")).unwrap_or_default();
         self.say(format!("Saved {name} ({size:.0} MB){note}"));
         *self.saved.lock().unwrap() = Some(file);
+    }
+
+    /// Call this when a recording starts or stops, or the setting changed.
+    fn refresh_dot(&self) {
+        let on = matches!(self.phase(), Phase::Recording(_)) && self.settings.lock().unwrap().dot;
+        let target = self.target.lock().unwrap().as_ref().map(|t| t.handle);
+        dot::show(target.filter(|_| on));
     }
 
     /// What the replay should be recording, if it is on.
@@ -441,8 +454,21 @@ fn saved_line(ui: &mut egui::Ui, text: &str) -> bool {
     line.double_clicked()
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Record,
+    Settings,
+}
+
 struct App {
     control: Arc<Control>,
+    tab: Tab,
+    /// Opens together with Windows.
+    startup: bool,
+    /// The reset button was clicked once.
+    sure: bool,
+    /// Opened by Windows, so it goes to the tray as soon as it can.
+    quiet: bool,
     targets: Vec<Target>,
     list_open: bool,
     programs: Vec<Program>,
@@ -453,11 +479,13 @@ struct App {
     tidied: bool,
 }
 
-pub fn run() {
+/// When it's quiet, there is only the icon by the clock.
+pub fn run(quiet: bool) {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Kine")
-            .with_inner_size([400.0, 684.0])
+            .with_inner_size([400.0, 636.0])
+            .with_decorations(false)
             .with_resizable(false)
             .with_maximize_button(false)
             .with_icon(icon()),
@@ -467,7 +495,7 @@ pub fn run() {
         centered: true,
         ..Default::default()
     };
-    let _ = eframe::run_native("Kine", options, Box::new(|cc| Ok(Box::new(App::new(cc)))));
+    let _ = eframe::run_native("Kine", options, Box::new(move |cc| Ok(Box::new(App::new(cc, quiet)))));
 }
 
 /// Made from assets/icon.png by tools/icon.py.
@@ -476,9 +504,12 @@ fn icon() -> egui::IconData {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext) -> Self {
+    fn new(cc: &eframe::CreationContext, quiet: bool) -> Self {
         style(&cc.egui_ctx);
         let settings = Settings::load();
+        if settings.on_top {
+            stay_on_top(&cc.egui_ctx, true);
+        }
         let volumes = Arc::new(Volumes::default());
         volumes.set(settings.game_volume / 100.0, settings.mic_volume / 100.0);
         let targets = capture::targets();
@@ -508,6 +539,10 @@ impl App {
             ctx: cc.egui_ctx.clone(),
             settings: Mutex::new(settings.clone()),
         });
+        dress(control.window(), DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0);
+        if quiet {
+            dress(control.window(), DWMWA_CLOAK, 1); // nobody can see it now, although Windows thinks it is open
+        }
         listen_for_shortcut(control.clone());
         keep_replays(control.clone(), woken);
         let (look, picked) = (control.clone(), control.clone());
@@ -521,6 +556,10 @@ impl App {
         });
         Self {
             control,
+            tab: Tab::Record,
+            startup: startup::is_on(),
+            sure: false,
+            quiet,
             targets,
             list_open: false,
             programs: Vec::new(),
@@ -529,6 +568,47 @@ impl App {
             opened: Instant::now(),
             tidied: false,
         }
+    }
+
+    /// Kine draws its own title bar, with the tabs in it.
+    fn title_bar(&mut self, ui: &mut egui::Ui) {
+        let bar = ui.max_rect();
+        if ui.interact(bar, ui.scope_id().with("move"), Sense::drag()).drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        let font = egui::FontId::proportional(16.0);
+        ui.painter().text(bar.center(), egui::Align2::CENTER_CENTER, "Kine", font, TEXT);
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let mut pick = None;
+            if icon_button(ui, "Record", self.tab == Tab::Record, record_icon) {
+                pick = Some(Tab::Record);
+            }
+            if icon_button(ui, "Settings", self.tab == Tab::Settings, gear_icon) {
+                pick = Some(Tab::Settings);
+            }
+            if let Some(tab) = pick {
+                self.tab = tab;
+                self.choosing_shortcut = None;
+                self.sure = false;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let close = |p: &egui::Painter, at: egui::Pos2, ink| {
+                    for y in [-4.5, 4.5] {
+                        p.line_segment([at - vec2(4.5, y), at + vec2(4.5, y)], Stroke::new(1.6, ink));
+                    }
+                };
+                if icon_button(ui, "Close", false, close) {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                let small = |p: &egui::Painter, at: egui::Pos2, ink| {
+                    p.line_segment([at - vec2(5.0, 0.0), at + vec2(5.0, 0.0)], Stroke::new(1.6, ink));
+                };
+                if icon_button(ui, "Minimise", false, small) {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+            });
+        });
     }
 
     /// The big button with the timer above it.
@@ -559,6 +639,12 @@ impl App {
             let font = egui::FontId::proportional(18.0);
             let ink = if on { Color32::WHITE } else { DIM };
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, font, ink);
+            if on {
+                let name = self.control.settings.lock().unwrap().shortcut.name();
+                let at = rect.right_center() - vec2(14.0, 0.0);
+                let ink = Color32::from_white_alpha(170);
+                ui.painter().text(at, egui::Align2::RIGHT_CENTER, name, egui::FontId::proportional(13.0), ink);
+            }
             if on && response.clicked() {
                 self.control.toggle();
             }
@@ -651,11 +737,9 @@ impl App {
         ui.horizontal(|ui| {
             let mut on = settings.replay > 0;
             if ui.add_sized([110.0, 24.0], Left(&mut on, "Replay")).clicked() {
-                settings.replay = if on { REPLAY } else { 0 };
+                settings.replay = if on { settings.replay_length } else { 0 };
             }
-            let length = if on { settings.replay } else { REPLAY };
-            let text = REPLAYS.iter().find(|r| r.0 == length).map_or("", |r| r.1);
-            ui.label(RichText::new(text).color(if on { TEXT } else { DIM }));
+            ui.label(RichText::new(length_name(settings.replay_length)).color(if on { TEXT } else { DIM }));
             let can = on && !self.control.replay.saving.load(Ordering::Relaxed);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(can, |ui| {
@@ -668,6 +752,19 @@ impl App {
         let note = self.control.replay.note.lock().unwrap().clone();
         if settings.replay > 0 && !note.is_empty() {
             ui.label(RichText::new(note).color(DIM));
+        }
+    }
+
+    fn replay_length(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
+        row(ui, "Replay length", |ui| {
+            list(ui, "replay length", length_name(settings.replay_length).into(), |ui| {
+                for (seconds, name) in REPLAYS {
+                    ui.selectable_value(&mut settings.replay_length, seconds, name);
+                }
+            })
+        });
+        if settings.replay > 0 {
+            settings.replay = settings.replay_length;
         }
     }
 
@@ -717,9 +814,8 @@ impl App {
     }
 
     fn folder(&mut self, ui: &mut egui::Ui, folder: &Path) {
-        ui.label(RichText::new("Save to").color(DIM));
-        ui.horizontal(|ui| {
-            let width = ui.available_width() - 2.0 * (70.0 + ui.spacing().item_spacing.x);
+        row(ui, "Save to", |ui| {
+            let width = ui.available_width() - 70.0 - ui.spacing().item_spacing.x;
             let text = egui::Label::new(folder.display().to_string()).truncate();
             ui.scope(|ui| {
                 ui.set_width(width);
@@ -728,11 +824,138 @@ impl App {
             if ui.add_sized([70.0, 28.0], egui::Button::new("Change")).clicked() {
                 pick_folder(self.control.clone());
             }
-            if ui.add_sized([70.0, 28.0], egui::Button::new("Open")).clicked() {
-                open_folder(folder);
+        });
+    }
+
+    fn record_tab(&mut self, ui: &mut egui::Ui, settings: &mut Settings, ready: bool) {
+        self.top(ui);
+        ui.add_space(6.0);
+        card(ui, |ui| {
+            ui.add_enabled_ui(ready, |ui| self.source(ui));
+        });
+        card(ui, |ui| {
+            self.sound(ui, "Sound", &mut settings.game, &mut settings.game_volume, ready);
+            ui.add_enabled_ui(ready && settings.game, |ui| self.sound_from(ui, settings));
+            self.sound(ui, "Mic", &mut settings.mic, &mut settings.mic_volume, ready);
+            ui.add_enabled_ui(ready && settings.mic, |ui| {
+                row(ui, "", |ui| ui.checkbox(&mut settings.clean_mic, "Noise suppression"))
+            });
+        });
+        card(ui, |ui| self.replay(ui, settings));
+        if ui.add_sized([ui.available_width(), 32.0], egui::Button::new("Open recordings")).clicked() {
+            open_folder(&settings.folder);
+        }
+    }
+
+    fn settings_tab(&mut self, ui: &mut egui::Ui, settings: &mut Settings, ready: bool) {
+        card(ui, |ui| {
+            heading(ui, "Videos");
+            ui.add_enabled_ui(ready, |ui| {
+                self.frame_rate(ui, settings);
+                self.replay_length(ui, settings);
+                self.folder(ui, &settings.folder);
+            });
+        });
+        card(ui, |ui| {
+            heading(ui, "Shortcuts");
+            ui.add_enabled_ui(ready, |ui| {
+                self.shortcut(ui, 0, "Record", &mut settings.shortcut);
+                self.shortcut(ui, 1, "Save replay", &mut settings.replay_shortcut);
+            });
+        });
+        card(ui, |ui| {
+            heading(ui, "Kine");
+            if ui.checkbox(&mut self.startup, "Start with Windows, in the tray").clicked() {
+                self.startup = startup::set(self.startup);
+            }
+            ui.checkbox(&mut settings.to_tray, "Close to the tray");
+            ui.checkbox(&mut settings.on_top, "Always on top");
+            ui.checkbox(&mut settings.dot, "Red dot on the screen while recording");
+        });
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+            if ui.add_sized([width, 32.0], egui::Button::new("Kine on GitHub")).clicked() {
+                let page = w!("https://github.com/bunsigh/Kine/releases");
+                unsafe { ShellExecuteW(None, w!("open"), page, None, None, SW_SHOWNORMAL) };
+            }
+            let text = if self.sure { "Click again to reset" } else { "Reset settings" };
+            let reset = ui.add_enabled_ui(ready, |ui| ui.add_sized([width, 32.0], egui::Button::new(text))).inner;
+            if reset.clicked() && self.sure {
+                *settings = Settings::default();
+                self.control.settings.lock().unwrap().folder = settings.folder.clone();
+                self.startup = startup::set(false);
+                self.control.say("All settings are reset.");
+            }
+            if reset.clicked() {
+                self.sure = !self.sure;
             }
         });
     }
+
+    /// The bar at the bottom: what just happened, and which Kine this is.
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).color(DIM));
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                if self.tab == Tab::Record && self.control.shortcut_taken.iter().any(|t| t.load(Ordering::Relaxed)) {
+                    ui.label(RichText::new("Another program uses a shortcut. See Settings.").color(RED_LIT));
+                }
+                self.message(ui);
+            });
+        });
+    }
+}
+
+fn heading(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).size(15.0));
+}
+
+fn length_name(seconds: u32) -> &'static str {
+    REPLAYS.iter().find(|r| r.0 == seconds).map_or("", |r| r.1)
+}
+
+fn stay_on_top(ctx: &egui::Context, on: bool) {
+    let level = if on { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
+    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+}
+
+/// Sets how Windows shows the window.
+fn dress(window: HWND, what: DWMWINDOWATTRIBUTE, how: i32) {
+    let _ = unsafe { DwmSetWindowAttribute(window, what, &how as *const _ as _, size_of::<i32>() as u32) };
+}
+
+/// A rounded box with things that belong together.
+fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let frame = egui::Frame::new().fill(CARD).stroke(Stroke::new(1.0, EDGE)).corner_radius(10).inner_margin(12);
+    frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add(ui);
+    });
+    ui.add_space(2.0);
+}
+
+/// A button in the title bar. The drawing gets the middle, and the colour to draw in.
+fn icon_button(ui: &mut egui::Ui, name: &str, open: bool, draw: impl FnOnce(&egui::Painter, egui::Pos2, Color32)) -> bool {
+    let (rect, button) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
+    let fill = if open { RED_DARK } else if button.hovered() { FIELD_LIT } else { CARD };
+    let ink = if open { RED_LIT } else if button.hovered() { TEXT } else { DIM };
+    ui.painter().rect_filled(rect, 7.0, fill);
+    draw(ui.painter(), rect.center(), ink);
+    button.on_hover_text(name).clicked()
+}
+
+fn record_icon(painter: &egui::Painter, at: egui::Pos2, ink: Color32) {
+    painter.circle_stroke(at, 7.5, Stroke::new(1.6, ink));
+    painter.circle_filled(at, 3.2, ink);
+}
+
+fn gear_icon(painter: &egui::Painter, at: egui::Pos2, ink: Color32) {
+    for i in 0..8 {
+        let way = egui::Vec2::angled(i as f32 * std::f32::consts::TAU / 8.0);
+        painter.line_segment([at + way * 5.5, at + way * 8.2], Stroke::new(2.6, ink));
+    }
+    painter.circle_stroke(at, 5.2, Stroke::new(1.8, ink));
+    painter.circle_stroke(at, 1.9, Stroke::new(1.4, ink));
 }
 
 /// A name on the left and something to set on the right.
@@ -792,7 +1015,8 @@ impl eframe::App for App {
     // This also runs while the window is minimised.
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         // The X only puts the window away. Quit is in the menu of the icon by the clock.
-        if ctx.input(|i| i.viewport().close_requested()) && tray::shown() && !self.control.window().is_invalid() {
+        let closing = ctx.input(|i| i.viewport().close_requested()) && self.control.settings.lock().unwrap().to_tray;
+        if closing && tray::shown() && !self.control.window().is_invalid() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.control.hide();
         }
@@ -803,29 +1027,20 @@ impl eframe::App for App {
         let before = self.control.settings.lock().unwrap().clone();
         let mut settings = before.clone();
 
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(BACK).inner_margin(20)).show(ui, |ui| {
-            self.top(ui);
-            ui.add_space(14.0);
-            ui.add_enabled_ui(ready, |ui| self.source(ui));
-            ui.add_space(10.0);
-            self.sound(ui, "Sound", &mut settings.game, &mut settings.game_volume, ready);
-            ui.add_enabled_ui(ready && settings.game, |ui| self.sound_from(ui, &mut settings));
-            self.sound(ui, "Mic", &mut settings.mic, &mut settings.mic_volume, ready);
-            ui.add_enabled_ui(ready && settings.mic, |ui| {
-                row(ui, "", |ui| ui.checkbox(&mut settings.clean_mic, "Noise suppression"))
-            });
-            ui.add_space(10.0);
-            ui.add_enabled_ui(ready, |ui| self.frame_rate(ui, &mut settings));
-            ui.add_enabled_ui(ready, |ui| self.shortcut(ui, 0, "Record shortcut", &mut settings.shortcut));
-            ui.add_space(10.0);
-            self.replay(ui, &mut settings);
-            ui.add_enabled_ui(ready && settings.replay > 0, |ui| {
-                self.shortcut(ui, 1, "Replay shortcut", &mut settings.replay_shortcut)
-            });
-            ui.add_space(10.0);
-            ui.add_enabled_ui(ready, |ui| self.folder(ui, &before.folder));
-            ui.add_space(8.0);
-            self.message(ui);
+        let bar = egui::Frame::new().fill(CARD);
+        let title = egui::Panel::top("title").exact_size(44.0).show_separator_line(false);
+        let shown = title.frame(bar.inner_margin(egui::Margin::symmetric(8, 0))).show(ui, |ui| self.title_bar(ui));
+        let line = shown.response.rect;
+        ui.painter().hline(line.x_range(), line.bottom() - 1.0, Stroke::new(2.0, RED));
+        let status = egui::Panel::bottom("status").show_separator_line(false);
+        let shown = status.frame(bar.inner_margin(egui::Margin::symmetric(14, 8))).show(ui, |ui| self.status_bar(ui));
+        let line = shown.response.rect;
+        ui.painter().hline(line.x_range(), line.top(), Stroke::new(1.0, EDGE));
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(BACK).inner_margin(14)).show(ui, |ui| {
+            match self.tab {
+                Tab::Record => self.record_tab(ui, &mut settings, ready),
+                Tab::Settings => self.settings_tab(ui, &mut settings, ready),
+            }
         });
 
         if settings != before {
@@ -838,6 +1053,7 @@ impl eframe::App for App {
             }
             let keys = |s: &Settings| (s.shortcut, s.replay_shortcut, s.replay > 0);
             let new_shortcut = keys(&settings) != keys(&before);
+            let on_top = settings.on_top;
             {
                 let mut now = self.control.settings.lock().unwrap();
                 let folder = now.folder.clone(); // the folder window may have changed it meanwhile
@@ -847,9 +1063,23 @@ impl eframe::App for App {
             if new_shortcut {
                 self.control.refresh_shortcut();
             }
+            self.control.refresh_dot();
+            if on_top != before.on_top {
+                stay_on_top(ui.ctx(), on_top);
+            }
         }
 
         self.control.refresh_replay();
+
+        // Windows can only put it away after the first picture is there.
+        if self.quiet {
+            if self.opened.elapsed() > Duration::from_millis(300) {
+                self.quiet = false;
+                self.control.hide();
+                dress(self.control.window(), DWMWA_CLOAK, 0);
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
 
         // Draw again only when something changes: on the next second while recording.
         if let Phase::Recording(since) = self.control.phase() {
@@ -895,9 +1125,9 @@ fn style(ctx: &egui::Context) {
         let v = &mut s.visuals;
         v.panel_fill = BACK;
         v.window_fill = FIELD;
-        v.window_stroke = Stroke::new(1.0, FIELD_LIT);
+        v.window_stroke = Stroke::new(1.0, EDGE);
         v.extreme_bg_color = FIELD;
-        v.selection.bg_fill = BLUE;
+        v.selection.bg_fill = RED;
         v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
         v.slider_trailing_fill = true;
         for (w, fill) in [
@@ -909,12 +1139,12 @@ fn style(ctx: &egui::Context) {
         ] {
             w.bg_fill = fill;
             w.weak_bg_fill = fill;
-            w.bg_stroke = Stroke::NONE;
+            w.bg_stroke = Stroke::new(1.0, EDGE);
             w.fg_stroke = Stroke::new(1.5, TEXT);
             w.corner_radius = CornerRadius::same(6);
             w.expansion = 0.0;
         }
-        v.widgets.inactive.bg_fill = Color32::from_rgb(70, 74, 85); // slider rail and handle
+        v.widgets.inactive.bg_fill = Color32::from_rgb(66, 66, 72); // slider rail and handle
     });
 }
 
