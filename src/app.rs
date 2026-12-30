@@ -20,23 +20,14 @@ use crate::apps::{self, App as Program};
 use crate::audio::{self, Source};
 use crate::capture::{self, Handle, Target};
 use crate::dot;
+use crate::icon;
 use crate::recorder::{self, Job, Volumes};
 use crate::replay::Ring;
 use crate::settings::{RATES, REPLAYS, Settings, Shortcut};
 use crate::startup;
+use crate::theme::{self, Colours, OWN, THEMES, now as colours};
 use crate::tray::{self, Look, Pick};
 use crate::update::{self, Release};
-
-const BACK: Color32 = Color32::from_rgb(12, 12, 14);
-const CARD: Color32 = Color32::from_rgb(25, 25, 27);
-const EDGE: Color32 = Color32::from_rgb(49, 49, 52);
-const FIELD: Color32 = Color32::from_rgb(35, 35, 38);
-const FIELD_LIT: Color32 = Color32::from_rgb(48, 48, 52);
-const TEXT: Color32 = Color32::from_rgb(232, 233, 237);
-const DIM: Color32 = Color32::from_rgb(145, 146, 152);
-const RED: Color32 = Color32::from_rgb(214, 52, 64);
-const RED_LIT: Color32 = Color32::from_rgb(230, 72, 84);
-const RED_DARK: Color32 = Color32::from_rgb(78, 26, 32);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
@@ -231,6 +222,22 @@ impl Control {
             me.set_phase(Phase::Ready);
             give_memory_back();
         }));
+    }
+
+    /// Puts the picture on the window and by the clock.
+    fn show_icon(&self) {
+        // The window library only changes the small one. The taskbar shows the big one.
+        for (which, size) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
+            unsafe {
+                let size = GetSystemMetrics(size).max(16) as usize;
+                if let Ok(icon) = tray::icon(size, false) {
+                    // Windows has at most a few of these in use, so the old one can stay.
+                    SendMessageW(self.window(), WM_SETICON, Some(WPARAM(which as usize)), Some(LPARAM(icon.0 as isize)));
+                }
+            }
+        }
+        self.ctx.request_repaint();
+        tray::refresh();
     }
 
     fn set_update(&self, update: Update) {
@@ -464,14 +471,18 @@ fn give_memory_back() {
     }
 }
 
-fn pick_folder(control: Arc<Control>) {
-    // On its own thread, so the timer keeps running behind the folder window.
+/// Shows Windows' own window for picking a file or folder. On its own thread, so the timer keeps running behind it.
+fn pick(what: FILEOPENDIALOGOPTIONS, title: &'static str, done: impl FnOnce(PathBuf) + Send + 'static) {
     thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let pick = || -> windows::core::Result<PathBuf> {
             let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-            dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
-            dialog.SetTitle(w!("Where should recordings go?"))?;
+            dialog.SetOptions(dialog.GetOptions()? | what | FOS_FORCEFILESYSTEM)?;
+            dialog.SetTitle(&HSTRING::from(title))?;
+            if !what.contains(FOS_PICKFOLDERS) {
+                let kinds = w!("*.png;*.jpg;*.jpeg;*.ico;*.bmp;*.gif;*.webp");
+                dialog.SetFileTypes(&[Common::COMDLG_FILTERSPEC { pszName: w!("Pictures"), pszSpec: kinds }])?;
+            }
             dialog.Show(None)?;
             let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
             let path = PathBuf::from(name.to_string().unwrap_or_default());
@@ -479,11 +490,24 @@ fn pick_folder(control: Arc<Control>) {
             Ok(path)
         };
         if let Ok(path) = pick() {
-            let mut s = control.settings.lock().unwrap();
-            s.folder = path;
-            s.save();
-            control.ctx.request_repaint();
+            done(path);
         }
+    });
+}
+
+fn pick_folder(control: Arc<Control>) {
+    pick(FOS_PICKFOLDERS, "Where should recordings go?", move |path| {
+        let mut s = control.settings.lock().unwrap();
+        s.folder = path;
+        s.save();
+        control.ctx.request_repaint();
+    });
+}
+
+fn pick_icon(control: Arc<Control>) {
+    pick(FOS_FILEMUSTEXIST, "Pick a picture for Kine", move |path| match icon::pick(&path) {
+        Ok(()) => control.show_icon(),
+        Err(_) => control.say("That picture can't be used. Try a PNG or JPG."),
     });
 }
 
@@ -508,7 +532,7 @@ pub fn show_file(file: &Path) -> windows::core::Result<()> {
 fn saved_line(ui: &mut egui::Ui, text: &str) -> bool {
     let id = ui.scope_id().with("saved");
     let lit = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-    let label = egui::Label::new(RichText::new(text).color(if lit { TEXT } else { DIM })).sense(Sense::click());
+    let label = egui::Label::new(RichText::new(text).color(if lit { colours().text } else { colours().dim })).sense(Sense::click());
     let line = ui.add(label).on_hover_cursor(egui::CursorIcon::PointingHand);
     if line.hovered() != lit {
         ui.data_mut(|d| d.insert_temp(id, line.hovered()));
@@ -544,6 +568,7 @@ struct App {
 
 /// When it's quiet, there is only the icon by the clock.
 pub fn run(quiet: bool, updated: bool) {
+    icon::load();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Kine")
@@ -551,7 +576,7 @@ pub fn run(quiet: bool, updated: bool) {
             .with_decorations(false)
             .with_resizable(false)
             .with_maximize_button(false)
-            .with_icon(icon()),
+            .with_icon(window_icon()),
         multisampling: 0,
         depth_buffer: 0,
         stencil_buffer: 0,
@@ -561,15 +586,15 @@ pub fn run(quiet: bool, updated: bool) {
     let _ = eframe::run_native("Kine", options, Box::new(move |cc| Ok(Box::new(App::new(cc, quiet, updated)))));
 }
 
-/// Made from assets/icon.png by tools/icon.py.
-fn icon() -> egui::IconData {
-    egui::IconData { rgba: include_bytes!("../assets/icon.rgba").to_vec(), width: 64, height: 64 }
+fn window_icon() -> egui::IconData {
+    egui::IconData { rgba: icon::pixels().to_vec(), width: icon::SIZE as u32, height: icon::SIZE as u32 }
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext, quiet: bool, updated: bool) -> Self {
-        style(&cc.egui_ctx);
         let settings = Settings::load();
+        theme::set(Colours::new(&settings));
+        style(&cc.egui_ctx);
         if settings.on_top {
             stay_on_top(&cc.egui_ctx, true);
         }
@@ -655,7 +680,7 @@ impl App {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
         let font = egui::FontId::proportional(16.0);
-        ui.painter().text(bar.center(), egui::Align2::CENTER_CENTER, "Kine", font, TEXT);
+        ui.painter().text(bar.center(), egui::Align2::CENTER_CENTER, "Kine", font, colours().text);
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let mut pick = None;
@@ -694,7 +719,7 @@ impl App {
         let phase = self.control.phase();
         let seconds = if let Phase::Recording(since) = phase { since.elapsed().as_secs() } else { 0 };
         let time = format!("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60);
-        let color = if matches!(phase, Phase::Recording(_)) { TEXT } else { DIM };
+        let color = if matches!(phase, Phase::Recording(_)) { colours().text } else { colours().dim };
         ui.vertical_centered(|ui| {
             ui.label(RichText::new(time).size(42.0).color(color));
             ui.add_space(6.0);
@@ -707,20 +732,20 @@ impl App {
             let on = matches!(phase, Phase::Ready | Phase::Recording(_));
             let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
             let fill = if !on {
-                FIELD
+                colours().field
             } else if response.hovered() {
-                RED_LIT
+                colours().accent_lit
             } else {
-                RED
+                colours().accent
             };
             ui.painter().rect_filled(rect, 8.0, fill);
             let font = egui::FontId::proportional(18.0);
-            let ink = if on { Color32::WHITE } else { DIM };
+            let ink = if on { colours().on_accent } else { colours().dim };
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, font, ink);
             if on {
                 let name = self.control.settings.lock().unwrap().shortcut.name();
                 let at = rect.right_center() - vec2(14.0, 0.0);
-                let ink = Color32::from_white_alpha(170);
+                let ink = colours().on_accent.gamma_multiply(0.7);
                 ui.painter().text(at, egui::Align2::RIGHT_CENTER, name, egui::FontId::proportional(13.0), ink);
             }
             if on && response.clicked() {
@@ -730,7 +755,7 @@ impl App {
     }
 
     fn source(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("What to record").color(DIM));
+        ui.label(RichText::new("What to record").color(colours().dim));
         let mut target = self.control.target.lock().unwrap();
         let text = target.as_ref().map(|t| t.name.clone()).unwrap_or_else(|| "Pick a screen or window".into());
         let open = list(ui, "source", text, |ui| {
@@ -757,7 +782,7 @@ impl App {
                 ui.spacing_mut().slider_width = ui.available_width() - 56.0;
                 ui.add(egui::Slider::new(volume, 0.0..=200.0).show_value(false).step_by(1.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(format!("{volume:.0}%")).color(if *on { TEXT } else { DIM }));
+                    ui.label(RichText::new(format!("{volume:.0}%")).color(if *on { colours().text } else { colours().dim }));
                 });
             });
         });
@@ -817,7 +842,7 @@ impl App {
             if ui.add_sized([110.0, 24.0], Left(&mut on, "Replay")).clicked() {
                 settings.replay = if on { settings.replay_length } else { 0 };
             }
-            ui.label(RichText::new(length_name(settings.replay_length)).color(if on { TEXT } else { DIM }));
+            ui.label(RichText::new(length_name(settings.replay_length)).color(if on { colours().text } else { colours().dim }));
             let can = on && !self.control.replay.saving.load(Ordering::Relaxed);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(can, |ui| {
@@ -829,7 +854,7 @@ impl App {
         });
         let note = self.control.replay.note.lock().unwrap().clone();
         if settings.replay > 0 && !note.is_empty() {
-            ui.label(RichText::new(note).color(DIM));
+            ui.label(RichText::new(note).color(colours().dim));
         }
     }
 
@@ -870,7 +895,7 @@ impl App {
                 }
             }
         } else if self.control.shortcut_taken[which].load(Ordering::Relaxed) {
-            ui.label(RichText::new("Another program uses that shortcut. Click it to pick another.").color(RED_LIT));
+            ui.label(RichText::new("Another program uses that shortcut. Click it to pick another.").color(colours().accent_ink));
         }
     }
 
@@ -879,7 +904,7 @@ impl App {
         let text = self.control.message.lock().unwrap().clone();
         let saved = self.control.saved.lock().unwrap().clone();
         let Some(file) = saved else {
-            ui.label(RichText::new(text).color(DIM));
+            ui.label(RichText::new(text).color(colours().dim));
             return;
         };
         if saved_line(ui, &text) {
@@ -925,6 +950,51 @@ impl App {
         }
     }
 
+    /// Theme, colours and icon.
+    fn look(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
+        heading(ui, "Look");
+        row(ui, "Theme", |ui| {
+            list(ui, "theme", settings.theme.clone(), |ui| {
+                for name in THEMES.iter().map(|t| t.name).chain([OWN]) {
+                    if ui.selectable_label(settings.theme == name, name).clicked() && settings.theme != name {
+                        // Your own one starts as the theme you had.
+                        if let Some(t) = THEMES.iter().find(|t| t.name == settings.theme && name == OWN) {
+                            settings.own_theme = [t.back, t.card, t.text];
+                            settings.accent = Some(settings.accent.unwrap_or(t.accent));
+                        } else {
+                            settings.accent = None;
+                        }
+                        settings.theme = name.into();
+                    }
+                }
+            })
+        });
+        if settings.theme == OWN {
+            row(ui, "Colors", |ui| {
+                for (colour, name) in settings.own_theme.iter_mut().zip(["Background", "Cards", "Words"]) {
+                    ui.color_edit_button_srgb(colour).on_hover_text(name);
+                }
+            });
+        }
+        row(ui, "Accent color", |ui| {
+            let normal = theme::own_accent(settings);
+            let mut accent = settings.accent.unwrap_or(normal);
+            if ui.color_edit_button_srgb(&mut accent).changed() {
+                settings.accent = Some(accent);
+            }
+            reset_button(ui, settings.accent.is_some_and(|a| a != normal), || settings.accent = None);
+        });
+        row(ui, "App icon", |ui| {
+            if ui.add_sized([70.0, 28.0], egui::Button::new("Change")).clicked() {
+                pick_icon(self.control.clone());
+            }
+            reset_button(ui, icon::is_own(), || {
+                icon::normal();
+                self.control.show_icon();
+            });
+        });
+    }
+
     fn settings_tab(&mut self, ui: &mut egui::Ui, settings: &mut Settings, ready: bool) {
         card(ui, |ui| {
             heading(ui, "Videos");
@@ -941,6 +1011,7 @@ impl App {
                 self.shortcut(ui, 1, "Save replay", &mut settings.replay_shortcut);
             });
         });
+        card(ui, |ui| self.look(ui, settings));
         card(ui, |ui| {
             heading(ui, "Kine");
             if ui.checkbox(&mut self.startup, "Start with Windows, in the tray").clicked() {
@@ -965,6 +1036,8 @@ impl App {
                 *settings = Settings::default();
                 self.control.settings.lock().unwrap().folder = settings.folder.clone();
                 self.startup = startup::set(false);
+                icon::normal();
+                self.control.show_icon();
                 self.control.say("All settings are reset.");
             }
             if reset.clicked() {
@@ -978,9 +1051,9 @@ impl App {
         let update = self.control.update.lock().unwrap().clone();
         match update {
             Update::Found(release) => {
-                let text = RichText::new(format!("Update to {}", release.version)).color(Color32::WHITE);
+                let text = RichText::new(format!("Update to {}", release.version)).color(colours().on_accent);
                 let can = self.control.phase() == Phase::Ready;
-                if ui.add_enabled(can, egui::Button::new(text).fill(RED)).clicked() {
+                if ui.add_enabled(can, egui::Button::new(text).fill(colours().accent)).clicked() {
                     let me = self.control.clone();
                     thread::spawn(move || me.update(release));
                 }
@@ -989,7 +1062,7 @@ impl App {
                 ui.label(format!("Updating {percent}%"));
             }
             Update::None | Update::Looking => {
-                let text = RichText::new(format!("v{}", update::VERSION)).color(DIM);
+                let text = RichText::new(format!("v{}", update::VERSION)).color(colours().dim);
                 let label = ui.add(egui::Label::new(text).sense(Sense::click())).on_hover_text("See what's new");
                 if label.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     unsafe { ShellExecuteW(None, w!("open"), update::PAGE, None, None, SW_SHOWNORMAL) };
@@ -1004,11 +1077,17 @@ impl App {
             self.version(ui);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                 if self.tab == Tab::Record && self.control.shortcut_taken.iter().any(|t| t.load(Ordering::Relaxed)) {
-                    ui.label(RichText::new("Another program uses a shortcut. See Settings.").color(RED_LIT));
+                    ui.label(RichText::new("Another program uses a shortcut. See Settings.").color(colours().accent_ink));
                 }
                 self.message(ui);
             });
         });
+    }
+}
+
+fn reset_button(ui: &mut egui::Ui, on: bool, reset: impl FnOnce()) {
+    if ui.add_enabled(on, egui::Button::new("Reset").min_size(vec2(70.0, 28.0))).clicked() {
+        reset();
     }
 }
 
@@ -1032,7 +1111,7 @@ fn dress(window: HWND, what: DWMWINDOWATTRIBUTE, how: i32) {
 
 /// A rounded box with things that belong together.
 fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    let frame = egui::Frame::new().fill(CARD).stroke(Stroke::new(1.0, EDGE)).corner_radius(10).inner_margin(12);
+    let frame = egui::Frame::new().fill(colours().card).stroke(Stroke::new(1.0, colours().edge)).corner_radius(10).inner_margin(12);
     frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         add(ui);
@@ -1043,8 +1122,8 @@ fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 /// A button in the title bar. The drawing gets the middle, and the colour to draw in.
 fn icon_button(ui: &mut egui::Ui, name: &str, open: bool, draw: impl FnOnce(&egui::Painter, egui::Pos2, Color32)) -> bool {
     let (rect, button) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
-    let fill = if open { RED_DARK } else if button.hovered() { FIELD_LIT } else { CARD };
-    let ink = if open { RED_LIT } else if button.hovered() { TEXT } else { DIM };
+    let fill = if open { colours().accent_dark } else if button.hovered() { colours().field_lit } else { colours().card };
+    let ink = if open { colours().accent_ink } else if button.hovered() { colours().text } else { colours().dim };
     ui.painter().rect_filled(rect, 7.0, fill);
     draw(ui.painter(), rect.center(), ink);
     button.on_hover_text(name).clicked()
@@ -1079,7 +1158,7 @@ fn list(ui: &mut egui::Ui, id: &str, text: String, add: impl FnOnce(&mut egui::U
 }
 
 fn combo(ui: &egui::Ui, id: &str, text: String) -> egui::ComboBox<'static> {
-    egui::ComboBox::from_id_salt(id).width(ui.available_width()).height(300.0).truncate().selected_text(text)
+    egui::ComboBox::from_id_salt(id).width(ui.available_width()).height(350.0).truncate().selected_text(text)
 }
 
 /// Function keys work alone. Letters and digits need Ctrl or Alt, or you could not type them any more.
@@ -1111,7 +1190,7 @@ impl egui::Widget for LeftLabel<'_> {
     fn ui(self, ui: &mut egui::Ui) -> egui::Response {
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(RichText::new(self.0).color(DIM))
+            ui.label(RichText::new(self.0).color(colours().dim))
         })
         .inner
     }
@@ -1133,19 +1212,27 @@ impl eframe::App for App {
         let before = self.control.settings.lock().unwrap().clone();
         let mut settings = before.clone();
 
-        let bar = egui::Frame::new().fill(CARD);
+        let bar = egui::Frame::new().fill(colours().card);
         let title = egui::Panel::top("title").exact_size(44.0).show_separator_line(false);
         let shown = title.frame(bar.inner_margin(egui::Margin::symmetric(8, 0))).show(ui, |ui| self.title_bar(ui));
         let line = shown.response.rect;
-        ui.painter().hline(line.x_range(), line.bottom() - 1.0, Stroke::new(2.0, RED));
+        ui.painter().hline(line.x_range(), line.bottom() - 1.0, Stroke::new(2.0, colours().accent));
         let status = egui::Panel::bottom("status").show_separator_line(false);
         let shown = status.frame(bar.inner_margin(egui::Margin::symmetric(14, 8))).show(ui, |ui| self.status_bar(ui));
         let line = shown.response.rect;
-        ui.painter().hline(line.x_range(), line.top(), Stroke::new(1.0, EDGE));
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(BACK).inner_margin(14)).show(ui, |ui| {
+        ui.painter().hline(line.x_range(), line.top(), Stroke::new(1.0, colours().edge));
+        // Room for the scroll bar next to the cards.
+        let right = if self.tab == Tab::Settings { 3 } else { 14 };
+        let margin = egui::Margin { left: 14, right, top: 14, bottom: 14 };
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(colours().back).inner_margin(margin)).show(ui, |ui| {
             match self.tab {
                 Tab::Record => self.record_tab(ui, &mut settings, ready),
-                Tab::Settings => self.settings_tab(ui, &mut settings, ready),
+                Tab::Settings => {
+                    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                        ui.set_max_width(ui.available_width() - 11.0);
+                        self.settings_tab(ui, &mut settings, ready);
+                    });
+                }
             }
         });
 
@@ -1160,6 +1247,12 @@ impl eframe::App for App {
             let keys = |s: &Settings| (s.shortcut, s.replay_shortcut, s.replay > 0);
             let new_shortcut = keys(&settings) != keys(&before);
             let on_top = settings.on_top;
+            let look = Colours::new(&settings);
+            if look != colours() {
+                theme::set(look);
+                style(ui.ctx());
+                ui.ctx().request_repaint();
+            }
             {
                 let mut now = self.control.settings.lock().unwrap();
                 let folder = now.folder.clone(); // the folder window may have changed it meanwhile
@@ -1229,28 +1322,28 @@ fn style(ctx: &egui::Context) {
         s.spacing.interact_size.y = 26.0;
         s.interaction.selectable_labels = false;
         let v = &mut s.visuals;
-        v.panel_fill = BACK;
-        v.window_fill = FIELD;
-        v.window_stroke = Stroke::new(1.0, EDGE);
-        v.extreme_bg_color = FIELD;
-        v.selection.bg_fill = RED;
-        v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+        v.panel_fill = colours().back;
+        v.window_fill = colours().field;
+        v.window_stroke = Stroke::new(1.0, colours().edge);
+        v.extreme_bg_color = colours().field;
+        v.selection.bg_fill = colours().accent;
+        v.selection.stroke = Stroke::new(1.0, colours().on_accent);
         v.slider_trailing_fill = true;
         for (w, fill) in [
-            (&mut v.widgets.noninteractive, BACK),
-            (&mut v.widgets.inactive, FIELD),
-            (&mut v.widgets.hovered, FIELD_LIT),
-            (&mut v.widgets.active, FIELD_LIT),
-            (&mut v.widgets.open, FIELD_LIT),
+            (&mut v.widgets.noninteractive, colours().back),
+            (&mut v.widgets.inactive, colours().field),
+            (&mut v.widgets.hovered, colours().field_lit),
+            (&mut v.widgets.active, colours().field_lit),
+            (&mut v.widgets.open, colours().field_lit),
         ] {
             w.bg_fill = fill;
             w.weak_bg_fill = fill;
-            w.bg_stroke = Stroke::new(1.0, EDGE);
-            w.fg_stroke = Stroke::new(1.5, TEXT);
+            w.bg_stroke = Stroke::new(1.0, colours().edge);
+            w.fg_stroke = Stroke::new(1.5, colours().text);
             w.corner_radius = CornerRadius::same(6);
             w.expansion = 0.0;
         }
-        v.widgets.inactive.bg_fill = Color32::from_rgb(66, 66, 72); // slider rail and handle
+        v.widgets.inactive.bg_fill = colours().rail; // slider rail and handle
     });
 }
 
