@@ -7,6 +7,7 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{FOLDERID_Videos, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
 
+use crate::theme::{OWN, Rgb, THEMES};
 use crate::apps::App;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -85,6 +86,12 @@ pub struct Settings {
     pub dot: bool,
     /// Ask GitHub for a newer Kine now and then.
     pub updates: bool,
+    /// The name of a theme, or of your own one.
+    pub theme: String,
+    /// Instead of the accent colour of the theme.
+    pub accent: Option<Rgb>,
+    /// Background, cards and words of your own theme.
+    pub own_theme: [Rgb; 3],
 }
 
 pub const RATES: [i64; 3] = [30, 60, 120];
@@ -110,6 +117,9 @@ impl Default for Settings {
             on_top: false,
             dot: false,
             updates: true,
+            theme: THEMES[0].name.into(),
+            accent: None,
+            own_theme: [THEMES[0].back, THEMES[0].card, THEMES[0].text],
         }
     }
 }
@@ -125,6 +135,15 @@ fn videos() -> PathBuf {
             Err(_) => PathBuf::from("."),
         }
     }
+}
+
+fn hex([r, g, b]: Rgb) -> String {
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+fn colour(text: &str) -> Option<Rgb> {
+    let digits = text.strip_prefix('#').filter(|d| d.len() == 6)?;
+    u32::from_str_radix(digits, 16).ok().map(|c| [(c >> 16) as u8, (c >> 8) as u8, c as u8])
 }
 
 fn file() -> PathBuf {
@@ -167,6 +186,12 @@ impl Settings {
                 "close to tray" => s.to_tray = value == "on",
                 "always on top" => s.on_top = value == "on",
                 "look for updates" => s.updates = value == "on",
+                "theme" if value == OWN || THEMES.iter().any(|t| t.name == value) => s.theme = value.into(),
+                "accent" => s.accent = colour(value),
+                "own theme" => {
+                    let list: Vec<Rgb> = value.split(' ').filter_map(colour).collect();
+                    s.own_theme = list.try_into().unwrap_or(s.own_theme);
+                }
                 "dot while recording" => s.dot = value == "on",
                 "sound from" => {
                     // Neither can hold a "|" (see apps.rs), so it safely separates them.
@@ -191,7 +216,8 @@ impl Settings {
         format!(
             "game sound = {}\ngame volume = {:.0}\nmic = {}\nmic volume = {:.0}\nnoise suppression = {}\nfolder = {}\nshortcut = {}\nframes per second = {}\n\
              sound from = {from}\nreplay = {}\nreplay seconds = {}\nreplay shortcut = {}\n\
-             close to tray = {}\nalways on top = {}\ndot while recording = {}\nlook for updates = {}\n",
+             close to tray = {}\nalways on top = {}\ndot while recording = {}\nlook for updates = {}\n\
+             theme = {}\naccent = {}\nown theme = {}\n",
             on(self.game),
             self.game_volume,
             on(self.mic),
@@ -207,6 +233,9 @@ impl Settings {
             on(self.on_top),
             on(self.dot),
             on(self.updates),
+            self.theme,
+            self.accent.map_or("of the theme".into(), hex),
+            self.own_theme.map(hex).join(" "),
         )
     }
 }
@@ -237,6 +266,9 @@ mod tests {
             on_top: true,
             dot: true,
             updates: false,
+            theme: OWN.into(),
+            accent: Some([1, 160, 255]),
+            own_theme: [[0, 10, 200], [30, 40, 50], [250, 251, 252]],
         };
         assert_eq!(Settings::read(&s.write()), s);
         let off = Settings { replay: 0, ..s.clone() };
