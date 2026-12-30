@@ -117,7 +117,8 @@ impl Drop for Picture {
 }
 
 impl Capture {
-    pub fn start(device: &ID3D11Device, handle: Handle) -> Result<Self> {
+    /// `fps` is how many pictures a second will be used.
+    pub fn start(device: &ID3D11Device, handle: Handle, fps: i64) -> Result<Self> {
         const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
         unsafe {
             let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
@@ -157,7 +158,8 @@ impl Capture {
             let session = pool.CreateCaptureSession(&item)?;
             // Not every Windows version has these, and recording works without them.
             let _ = session.SetIsBorderRequired(false);
-            let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 40_000 });
+            // Two pictures for every frame, so there is always a fresh one. More would be thrown away on a fast screen.
+            let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 5_000_000 / fps });
             session.StartCapture()?;
             Ok(Self { item, pool, session, newest, handle })
         }
