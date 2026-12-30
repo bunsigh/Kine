@@ -256,8 +256,7 @@ impl Control {
         }
         let found = update::look();
         let text = match &found {
-            Ok(Some(_)) => String::new(),
-            Ok(None) => "You have the newest version.".into(),
+            Ok(_) => String::new(),
             Err(e) => e.clone(),
         };
         self.set_update(found.ok().flatten().map_or(Update::None, Update::Found));
