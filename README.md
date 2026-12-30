@@ -10,7 +10,10 @@
 - **Sound** from everything, or only from the programs you tick
 - **Your mic**, with noise suppression against keyboard clicks and fans
 - **Stays out of the way** in the system tray, with shortcuts that work in games
+- **Updates itself** when you click Update
 - **Safe:** if the PC crashes, the recording is saved the next time you open Kine
+
+Kine asks GitHub once a day if there is a new version. You can turn that off in the settings. It sends nothing else.
 
 It leaves out streaming, scenes and webcams on purpose, to stay small.
 
@@ -26,6 +29,7 @@ It leaves out streaming, scenes and webcams on purpose, to stay small.
 | Change settings | Click the gear at the top |
 | Hide Kine | Close the window. It keeps running by the clock |
 | Quit Kine | Right-click its icon by the clock, then **Quit** |
+| Update Kine | Click **Update** in the bottom corner when it shows up |
 | Change a shortcut | Click it in the settings, then press the new keys |
 
 ## Get it
