@@ -94,7 +94,11 @@ pub struct Settings {
     pub own_theme: [Rgb; 3],
 }
 
-pub const RATES: [i64; 3] = [30, 60, 120];
+/// The ones in the list. Any other number can be typed in.
+pub const RATES: [(u32, &str); 3] = [(30, "30 fps"), (60, "60 fps"), (120, "120 fps")];
+pub const RATE_LIMITS: (u32, u32) = (10, 120);
+/// In seconds. At 1080p the longest one takes about 4 GB while it is on.
+pub const REPLAY_LIMITS: (u32, u32) = (5, 1200);
 pub const REPLAYS: [(u32, &str); 4] =
     [(30, "Last 30 seconds"), (60, "Last minute"), (120, "Last 2 minutes"), (300, "Last 5 minutes")];
 
@@ -146,6 +150,10 @@ fn colour(text: &str) -> Option<Rgb> {
     u32::from_str_radix(digits, 16).ok().map(|c| [(c >> 16) as u8, (c >> 8) as u8, c as u8])
 }
 
+fn number(text: &str, (least, most): (u32, u32)) -> Option<u32> {
+    text.parse().ok().filter(|n| (least..=most).contains(n))
+}
+
 fn file() -> PathBuf {
     std::env::current_exe().unwrap_or_default().with_file_name("settings.txt")
 }
@@ -177,11 +185,11 @@ impl Settings {
                 "shortcut" => s.shortcut = Shortcut::read(value).unwrap_or(s.shortcut),
                 "replay shortcut" => s.replay_shortcut = Shortcut::read(value).unwrap_or(s.replay_shortcut),
                 "frames per second" => {
-                    s.fps = value.parse().ok().filter(|n| RATES.contains(n)).unwrap_or(s.fps);
+                    s.fps = number(value, RATE_LIMITS).map_or(s.fps, i64::from);
                 }
                 "replay" => on = Some(value == "on"),
                 "replay seconds" => {
-                    seconds = value.parse().ok().filter(|n| REPLAYS.iter().any(|r| r.0 == *n)).unwrap_or(0);
+                    seconds = number(value, REPLAY_LIMITS).unwrap_or(0);
                 }
                 "close to tray" => s.to_tray = value == "on",
                 "always on top" => s.on_top = value == "on",
@@ -243,6 +251,18 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_stay_inside_the_limits() {
+        let read = |fps: &str, seconds: &str| {
+            let s = Settings::read(&format!("frames per second = {fps}\nreplay = on\nreplay seconds = {seconds}"));
+            (s.fps, s.replay)
+        };
+        assert_eq!(read("75", "45"), (75, 45));
+        assert_eq!(read("10", "1200"), (10, 1200));
+        assert_eq!(read("121", "1201"), (60, 120));
+        assert_eq!(read("fast", "4"), (60, 120));
+    }
 
     #[test]
     fn settings_survive_a_restart() {
