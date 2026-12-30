@@ -17,6 +17,7 @@
 | `dot.rs` | The red dot on the screen while recording |
 | `settings.rs` | What Kine remembers |
 | `startup.rs` | Opening Kine together with Windows |
+| `update.rs` | Finding and installing a new version |
 | `recorder.rs` | Runs one recording from start to saved file |
 | `capture.rs` | Gets pictures from Windows |
 | `audio.rs` | Listens to the PC and the mic, and keeps the sound in sync |
