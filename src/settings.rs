@@ -83,6 +83,8 @@ pub struct Settings {
     pub on_top: bool,
     /// A red dot on the screen while recording.
     pub dot: bool,
+    /// Ask GitHub for a newer Kine now and then.
+    pub updates: bool,
 }
 
 pub const RATES: [i64; 3] = [30, 60, 120];
@@ -107,6 +109,7 @@ impl Default for Settings {
             to_tray: true,
             on_top: false,
             dot: false,
+            updates: true,
         }
     }
 }
@@ -163,6 +166,7 @@ impl Settings {
                 }
                 "close to tray" => s.to_tray = value == "on",
                 "always on top" => s.on_top = value == "on",
+                "look for updates" => s.updates = value == "on",
                 "dot while recording" => s.dot = value == "on",
                 "sound from" => {
                     // Neither can hold a "|" (see apps.rs), so it safely separates them.
@@ -187,7 +191,7 @@ impl Settings {
         format!(
             "game sound = {}\ngame volume = {:.0}\nmic = {}\nmic volume = {:.0}\nnoise suppression = {}\nfolder = {}\nshortcut = {}\nframes per second = {}\n\
              sound from = {from}\nreplay = {}\nreplay seconds = {}\nreplay shortcut = {}\n\
-             close to tray = {}\nalways on top = {}\ndot while recording = {}\n",
+             close to tray = {}\nalways on top = {}\ndot while recording = {}\nlook for updates = {}\n",
             on(self.game),
             self.game_volume,
             on(self.mic),
@@ -202,6 +206,7 @@ impl Settings {
             on(self.to_tray),
             on(self.on_top),
             on(self.dot),
+            on(self.updates),
         )
     }
 }
@@ -231,6 +236,7 @@ mod tests {
             to_tray: false,
             on_top: true,
             dot: true,
+            updates: false,
         };
         assert_eq!(Settings::read(&s.write()), s);
         let off = Settings { replay: 0, ..s.clone() };
