@@ -4,9 +4,11 @@ mod app;
 mod apps;
 mod audio;
 mod capture;
+mod dot;
 mod recorder;
 mod replay;
 mod settings;
+mod startup;
 mod tray;
 mod video;
 
@@ -23,22 +25,23 @@ fn main() {
     if args.first().is_some_and(|a| a == "--test") {
         return test(&args[1..]);
     }
+    let quiet = args.first().is_some_and(|a| a == startup::QUIET);
     unsafe {
         // Opening it twice shows the one that is already open.
         let _keep = CreateMutexW(None, false, w!("Kine is open"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Ok(window) = FindWindowW(w!("Window Class"), w!("Kine")) {
+            if !quiet && let Ok(window) = FindWindowW(w!("Window Class"), w!("Kine")) {
                 let _ = ShowWindow(window, SW_RESTORE); // also when it is only in the tray
                 let _ = SetForegroundWindow(window);
             }
             return;
         }
     }
-    app::run();
+    app::run(quiet);
 }
 
 /// Records without a window:
-/// --test <seconds> <folder> <screen, or part of a window's title> [mic, or cleanmic] [fps=120] [app=Some.exe,Other.exe] [replay=30]
+/// --test <seconds> <folder> <screen, or part of a window's title> [mic, or cleanmic] [fps=120] [app=Some.exe,Other.exe] [replay=30] [dot]
 /// With replay, it saves the last so many seconds at the end.
 fn test(args: &[String]) {
     let [seconds, folder, wanted, rest @ ..] = args else { return println!("missing something") };
@@ -88,6 +91,9 @@ fn test(args: &[String]) {
         fps: option("fps").and_then(|n| n.parse().ok()).unwrap_or(60),
         volumes,
     };
+    if rest.iter().any(|a| a == "dot") {
+        dot::show(Some(target.handle));
+    }
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let seconds = Duration::from_secs_f32(seconds.parse().unwrap_or(5.0));
     if let Some(length) = option("replay").and_then(|n| n.parse().ok()) {
