@@ -75,14 +75,19 @@ pub struct Settings {
     pub sound_from: Vec<App>,
     /// How many seconds a replay holds. 0 is off.
     pub replay: u32,
+    /// How many it holds when it gets turned on.
+    pub replay_length: u32,
     pub replay_shortcut: Shortcut,
+    /// The X puts Kine by the clock instead of closing it.
+    pub to_tray: bool,
+    pub on_top: bool,
+    /// A red dot on the screen while recording.
+    pub dot: bool,
 }
 
 pub const RATES: [i64; 3] = [30, 60, 120];
-/// How many seconds the checkbox in the window turns on. The others can be set in settings.txt.
-pub const REPLAY: u32 = 120;
-pub const REPLAYS: [(u32, &str); 5] =
-    [(0, "Off"), (30, "Last 30 seconds"), (60, "Last minute"), (120, "Last 2 minutes"), (300, "Last 5 minutes")];
+pub const REPLAYS: [(u32, &str); 4] =
+    [(30, "Last 30 seconds"), (60, "Last minute"), (120, "Last 2 minutes"), (300, "Last 5 minutes")];
 
 impl Default for Settings {
     fn default() -> Self {
@@ -97,7 +102,11 @@ impl Default for Settings {
             fps: 60,
             sound_from: Vec::new(),
             replay: 0,
+            replay_length: 120,
             replay_shortcut: Shortcut { ctrl: false, alt: true, shift: false, key: 121 }, // Alt + F10
+            to_tray: true,
+            on_top: false,
+            dot: false,
         }
     }
 }
@@ -130,6 +139,8 @@ impl Settings {
 
     fn read(text: &str) -> Self {
         let mut s = Self::default();
+        // Version 1.0.0 had no line for on or off, only the seconds, with 0 for off.
+        let (mut on, mut seconds) = (None, 0);
         for line in text.lines() {
             let Some((name, value)) = line.split_once('=') else { continue };
             let (name, value) = (name.trim(), value.trim());
@@ -146,9 +157,13 @@ impl Settings {
                 "frames per second" => {
                     s.fps = value.parse().ok().filter(|n| RATES.contains(n)).unwrap_or(s.fps);
                 }
+                "replay" => on = Some(value == "on"),
                 "replay seconds" => {
-                    s.replay = value.parse().ok().filter(|n| REPLAYS.iter().any(|r| r.0 == *n)).unwrap_or(s.replay);
+                    seconds = value.parse().ok().filter(|n| REPLAYS.iter().any(|r| r.0 == *n)).unwrap_or(0);
                 }
+                "close to tray" => s.to_tray = value == "on",
+                "always on top" => s.on_top = value == "on",
+                "dot while recording" => s.dot = value == "on",
                 "sound from" => {
                     // Neither can hold a "|" (see apps.rs), so it safely separates them.
                     let parts: Vec<&str> = value.split('|').collect();
@@ -158,6 +173,10 @@ impl Settings {
                 _ => {}
             }
         }
+        if seconds > 0 {
+            s.replay_length = seconds;
+        }
+        s.replay = if on.unwrap_or(seconds > 0) { s.replay_length } else { 0 };
         s
     }
 
@@ -167,7 +186,8 @@ impl Settings {
         let from = if from.is_empty() { "everything" } else { &from };
         format!(
             "game sound = {}\ngame volume = {:.0}\nmic = {}\nmic volume = {:.0}\nnoise suppression = {}\nfolder = {}\nshortcut = {}\nframes per second = {}\n\
-             sound from = {from}\nreplay seconds = {}\nreplay shortcut = {}\n",
+             sound from = {from}\nreplay = {}\nreplay seconds = {}\nreplay shortcut = {}\n\
+             close to tray = {}\nalways on top = {}\ndot while recording = {}\n",
             on(self.game),
             self.game_volume,
             on(self.mic),
@@ -176,8 +196,12 @@ impl Settings {
             self.folder.display(),
             self.shortcut.write(),
             self.fps,
-            self.replay,
+            on(self.replay > 0),
+            self.replay_length,
             self.replay_shortcut.write(),
+            on(self.to_tray),
+            on(self.on_top),
+            on(self.dot),
         )
     }
 }
@@ -201,11 +225,21 @@ mod tests {
                 App { exe: "RobloxPlayerBeta.exe".into(), name: "Roblox = Game".into() },
                 App { exe: "Discord.exe".into(), name: "Discord".into() },
             ],
-            replay: 120,
+            replay: 300,
+            replay_length: 300,
             replay_shortcut: Shortcut { ctrl: false, alt: true, shift: true, key: 122 },
+            to_tray: false,
+            on_top: true,
+            dot: true,
         };
         assert_eq!(Settings::read(&s.write()), s);
+        let off = Settings { replay: 0, ..s.clone() };
+        assert_eq!(Settings::read(&off.write()), off);
         assert_eq!(s.shortcut.name(), "Ctrl + Shift + R");
         assert_eq!(Settings::read("rubbish\nmic volume = loud\nframes per second = 7\nreplay seconds = -1"), Settings::default());
+        // Version 1.0.0 had no line for on or off.
+        let old = |n| Settings::read(&format!("replay seconds = {n}\nreplay shortcut = alt 121"));
+        assert_eq!((old(60).replay, old(60).replay_length), (60, 60));
+        assert_eq!((old(0).replay, old(0).replay_length), (0, 120));
     }
 }
