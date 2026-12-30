@@ -25,6 +25,7 @@ use crate::replay::Ring;
 use crate::settings::{RATES, REPLAYS, Settings, Shortcut};
 use crate::startup;
 use crate::tray::{self, Look, Pick};
+use crate::update::{self, Release};
 
 const BACK: Color32 = Color32::from_rgb(12, 12, 14);
 const CARD: Color32 = Color32::from_rgb(25, 25, 27);
@@ -87,6 +88,15 @@ struct Replay {
     save_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
+#[derive(Clone, PartialEq)]
+enum Update {
+    None,
+    Looking,
+    Found(Release),
+    /// How much of it is here, in percent.
+    Loading(usize),
+}
+
 /// Shared between the window, the shortcuts and the recording.
 struct Control {
     phase: Mutex<Phase>,
@@ -99,6 +109,7 @@ struct Control {
     stop: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
     replay: Replay,
+    update: Mutex<Update>,
     closing: AtomicBool,
     /// For recording, and for saving a replay.
     shortcut_taken: [AtomicBool; 2],
@@ -220,6 +231,58 @@ impl Control {
             me.set_phase(Phase::Ready);
             give_memory_back();
         }));
+    }
+
+    fn set_update(&self, update: Update) {
+        *self.update.lock().unwrap() = update;
+        self.ctx.request_repaint();
+    }
+
+    /// Looks for a newer Kine. When nobody asked for it, it only speaks up if there is one.
+    fn look_for_update(&self, asked: bool) {
+        {
+            let mut update = self.update.lock().unwrap();
+            if !matches!(*update, Update::None) {
+                return;
+            }
+            *update = Update::Looking;
+        }
+        let found = update::look();
+        let text = match &found {
+            Ok(Some(_)) => String::new(),
+            Ok(None) => "You have the newest version.".into(),
+            Err(e) => e.clone(),
+        };
+        self.set_update(found.ok().flatten().map_or(Update::None, Update::Found));
+        if asked {
+            self.say(text);
+        }
+    }
+
+    /// Downloads the new Kine, and goes on as that one.
+    fn update(&self, release: Release) {
+        self.set_update(Update::Loading(0));
+        let mut last = 0;
+        let file = update::download(&release, |percent| {
+            if percent != last {
+                last = percent;
+                self.set_update(Update::Loading(percent));
+            }
+        });
+        let busy = || self.phase() != Phase::Ready || self.replay.saving.load(Ordering::Relaxed);
+        let done = file.and_then(|file| {
+            if busy() { Err("Kine is busy recording. Update when it's done.".into()) } else { update::swap(&file) }
+        });
+        if let Err(e) = done {
+            self.set_update(Update::Found(release));
+            return self.say(e);
+        }
+        self.hide();
+        tray::remove();
+        self.finish();
+        crate::make_room();
+        update::open_new();
+        std::process::exit(0);
     }
 
     fn finish(&self) {
@@ -480,11 +543,11 @@ struct App {
 }
 
 /// When it's quiet, there is only the icon by the clock.
-pub fn run(quiet: bool) {
+pub fn run(quiet: bool, updated: bool) {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Kine")
-            .with_inner_size([400.0, 636.0])
+            .with_inner_size([400.0, 670.0])
             .with_decorations(false)
             .with_resizable(false)
             .with_maximize_button(false)
@@ -495,7 +558,7 @@ pub fn run(quiet: bool) {
         centered: true,
         ..Default::default()
     };
-    let _ = eframe::run_native("Kine", options, Box::new(move |cc| Ok(Box::new(App::new(cc, quiet)))));
+    let _ = eframe::run_native("Kine", options, Box::new(move |cc| Ok(Box::new(App::new(cc, quiet, updated)))));
 }
 
 /// Made from assets/icon.png by tools/icon.py.
@@ -504,7 +567,7 @@ fn icon() -> egui::IconData {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext, quiet: bool) -> Self {
+    fn new(cc: &eframe::CreationContext, quiet: bool, updated: bool) -> Self {
         style(&cc.egui_ctx);
         let settings = Settings::load();
         if settings.on_top {
@@ -532,6 +595,7 @@ impl App {
                 thread: Default::default(),
                 save_thread: Default::default(),
             },
+            update: Mutex::new(Update::None),
             closing: AtomicBool::new(false),
             shortcut_taken: Default::default(),
             shortcut_thread: AtomicU32::new(0),
@@ -547,6 +611,20 @@ impl App {
         keep_replays(control.clone(), woken);
         let (look, picked) = (control.clone(), control.clone());
         tray::start(move || look.look(), move |pick| picked.picked(pick));
+
+        if updated {
+            control.say(format!("Kine is now version {}.", update::VERSION));
+        }
+        let me = control.clone();
+        thread::spawn(move || {
+            update::tidy();
+            loop {
+                if me.settings.lock().unwrap().updates {
+                    me.look_for_update(false);
+                }
+                thread::sleep(Duration::from_secs(24 * 60 * 60));
+            }
+        });
 
         let me = control.clone();
         thread::spawn(move || match recorder::rescue(&settings.folder) {
@@ -871,12 +949,15 @@ impl App {
             ui.checkbox(&mut settings.to_tray, "Close to the tray");
             ui.checkbox(&mut settings.on_top, "Always on top");
             ui.checkbox(&mut settings.dot, "Red dot on the screen while recording");
+            ui.checkbox(&mut settings.updates, "Check for updates automatically");
         });
         ui.horizontal(|ui| {
             let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
-            if ui.add_sized([width, 32.0], egui::Button::new("Kine on GitHub")).clicked() {
-                let page = w!("https://github.com/bunsigh/Kine/releases");
-                unsafe { ShellExecuteW(None, w!("open"), page, None, None, SW_SHOWNORMAL) };
+            let looking = *self.control.update.lock().unwrap() == Update::Looking;
+            let text = if looking { "Looking..." } else { "Check for updates" };
+            if ui.add_sized([width, 32.0], egui::Button::new(text)).clicked() {
+                let me = self.control.clone();
+                thread::spawn(move || me.look_for_update(true));
             }
             let text = if self.sure { "Click again to reset" } else { "Reset settings" };
             let reset = ui.add_enabled_ui(ready, |ui| ui.add_sized([width, 32.0], egui::Button::new(text))).inner;
@@ -892,10 +973,35 @@ impl App {
         });
     }
 
+    /// Which Kine this is, or a button when there is a newer one.
+    fn version(&mut self, ui: &mut egui::Ui) {
+        let update = self.control.update.lock().unwrap().clone();
+        match update {
+            Update::Found(release) => {
+                let text = RichText::new(format!("Update to {}", release.version)).color(Color32::WHITE);
+                let can = self.control.phase() == Phase::Ready;
+                if ui.add_enabled(can, egui::Button::new(text).fill(RED)).clicked() {
+                    let me = self.control.clone();
+                    thread::spawn(move || me.update(release));
+                }
+            }
+            Update::Loading(percent) => {
+                ui.label(format!("Updating {percent}%"));
+            }
+            Update::None | Update::Looking => {
+                let text = RichText::new(format!("v{}", update::VERSION)).color(DIM);
+                let label = ui.add(egui::Label::new(text).sense(Sense::click())).on_hover_text("See what's new");
+                if label.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    unsafe { ShellExecuteW(None, w!("open"), update::PAGE, None, None, SW_SHOWNORMAL) };
+                }
+            }
+        }
+    }
+
     /// The bar at the bottom: what just happened, and which Kine this is.
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-            ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).color(DIM));
+            self.version(ui);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                 if self.tab == Tab::Record && self.control.shortcut_taken.iter().any(|t| t.load(Ordering::Relaxed)) {
                     ui.label(RichText::new("Another program uses a shortcut. See Settings.").color(RED_LIT));
