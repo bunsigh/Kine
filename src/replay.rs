@@ -19,6 +19,7 @@ use windows::Win32::Media::MediaFoundation::{IMFByteStream, MFCreateMFByteStream
 use windows::Win32::System::Com::*;
 use windows::core::{HRESULT, Ref, Result, implement};
 
+use crate::apps;
 use crate::recorder::{Media, free_name};
 use crate::video::{self, Cut};
 
@@ -78,6 +79,22 @@ fn boxes(b: &[u8], from: usize, to: usize) -> Vec<([u8; 4], usize, usize)> {
 fn find(b: &[u8], from: usize, to: usize, path: &[&[u8; 4]]) -> Option<(usize, usize)> {
     let (_, a, e) = boxes(b, from, to).into_iter().find(|x| &x.0 == path[0])?;
     if path.len() == 1 { Some((a, e)) } else { find(b, a, e, &path[1..]) }
+}
+
+/// Deletes what a Kine left behind that crashed or lost power. It shows what was on the screen.
+pub fn tidy() {
+    for file in fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+        if whose(&file.file_name().to_string_lossy()).is_some_and(|process| !apps::is_running(process)) {
+            let _ = fs::remove_file(file.path());
+        }
+    }
+}
+
+/// The number of the Kine that made this temporary file.
+fn whose(name: &str) -> Option<u32> {
+    let saving = name.strip_prefix("kine-save-").and_then(|n| n.strip_suffix(".mp4"));
+    let running = || name.strip_prefix("kine-replay-")?.strip_suffix(".tmp")?.split_once('-').map(|n| n.0);
+    saving.or_else(running)?.parse().ok()
 }
 
 impl Ring {
@@ -400,5 +417,26 @@ impl IStream_Impl for Tap_Impl {
 
     fn Clone(&self) -> Result<IStream> {
         Err(E_NOTIMPL.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_old_leftovers_are_deleted() {
+        assert_eq!((whose("kine-save-12.mp4"), whose("kine-replay-34-0.tmp")), (Some(12), Some(34)));
+        assert_eq!((whose("kine-save-.mp4"), whose("kine-replay-x-0.tmp"), whose("holiday.mp4")), (None, None, None));
+        // Windows only gives programs numbers that can be divided by four, so nobody has this one.
+        let file = |n: u32| std::env::temp_dir().join(format!("kine-save-{n}.mp4"));
+        let (old, now) = (file(u32::MAX), file(std::process::id()));
+        for f in [&old, &now] {
+            fs::write(f, "test").unwrap();
+        }
+        tidy();
+        let left = (old.exists(), now.exists());
+        fs::remove_file(now).unwrap();
+        assert_eq!(left, (false, true));
     }
 }
