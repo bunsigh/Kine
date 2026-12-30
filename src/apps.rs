@@ -67,10 +67,17 @@ fn known_name(path: &str) -> Option<String> {
         if !read(&what, &mut found, &mut len) {
             return None;
         }
-        let text = String::from_utf16_lossy(std::slice::from_raw_parts(found as *const u16, len as usize));
-        let text = text.trim_end_matches('\0').trim();
-        (!text.is_empty()).then(|| text.replace('|', " ")) // the settings file uses that sign
+        // The length comes from the exe too, and can be wrong.
+        let left = (data.as_ptr() as usize + data.len()).saturating_sub(found as usize) / 2;
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(found as *const u16, left.min(len as usize)));
+        let text = plain(text.split('\0').next()?);
+        (!text.is_empty()).then_some(text)
     }
+}
+
+/// Without new lines and "|". Those mean something in the settings file, so a name could change other settings.
+pub fn plain(text: &str) -> String {
+    text.replace(|c: char| c.is_control() || c == '|', " ").trim().to_string()
 }
 
 struct Process {
@@ -94,6 +101,10 @@ fn processes() -> Vec<Process> {
         let _ = CloseHandle(list);
     }
     all
+}
+
+pub fn is_running(process: u32) -> bool {
+    processes().iter().any(|p| p.id == process)
 }
 
 /// The number of a running program. If it runs several times, the one that started the others.
