@@ -5,8 +5,8 @@
 
 ## What it does
 
-- **Records your screen or one window** at 30, 60 or 120 fps
-- **Replays:** press a shortcut to save the last 30 seconds to 5 minutes
+- **Records your screen or one window** at up to 120 fps
+- **Replays:** press a shortcut to save the last moments, from 5 seconds to 20 minutes
 - **Sound** from everything, or only from the programs you tick
 - **Your mic**, with noise suppression against keyboard clicks and fans
 - **Stays out of the way** in the system tray, with shortcuts that work in games
@@ -32,6 +32,7 @@ It leaves out streaming, scenes and webcams on purpose, to stay small.
 | Hide Kine | Close the window. It keeps running by the clock |
 | Quit Kine | Right-click its icon by the clock, then **Quit** |
 | Update Kine | Click **Update** in the bottom corner when it shows up |
+| Use your own frame rate or replay length | Settings, pick **Custom**, type a number and press <kbd>Enter</kbd> |
 | Change a shortcut | Click it in the settings, then press the new keys |
 
 ## Get it
