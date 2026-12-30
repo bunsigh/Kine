@@ -957,14 +957,7 @@ impl App {
             list(ui, "theme", settings.theme.clone(), |ui| {
                 for name in THEMES.iter().map(|t| t.name).chain([OWN]) {
                     if ui.selectable_label(settings.theme == name, name).clicked() && settings.theme != name {
-                        // Your own one starts as the theme you had.
-                        if let Some(t) = THEMES.iter().find(|t| t.name == settings.theme && name == OWN) {
-                            settings.own_theme = [t.back, t.card, t.text];
-                            settings.accent = Some(settings.accent.unwrap_or(t.accent));
-                        } else {
-                            settings.accent = None;
-                        }
-                        settings.theme = name.into();
+                        theme::switch(settings, name);
                     }
                 }
             })
