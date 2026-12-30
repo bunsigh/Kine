@@ -10,6 +10,7 @@
 - **Sound** from everything, or only from the programs you tick
 - **Your mic**, with noise suppression against keyboard clicks and fans
 - **Stays out of the way** in the system tray, with shortcuts that work in games
+- **Dark, light and black themes**, or your own colors, and your own picture as the app icon
 - **Updates itself** when you click Update
 - **Safe:** if the PC crashes, the recording is saved the next time you open Kine
 
@@ -27,6 +28,7 @@ It leaves out streaming, scenes and webcams on purpose, to stay small.
 | --- | --- |
 | Save a replay | Tick **Replay**, then press <kbd>Alt</kbd> + <kbd>F10</kbd> |
 | Change settings | Click the gear at the top |
+| Change the look | Settings, then **Look**. Your icon is only for you |
 | Hide Kine | Close the window. It keeps running by the clock |
 | Quit Kine | Right-click its icon by the clock, then **Quit** |
 | Update Kine | Click **Update** in the bottom corner when it shows up |
