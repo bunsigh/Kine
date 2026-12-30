@@ -1,4 +1,1 @@
 /target
-/rmeta*/
-*.exe
-/.cargo/config.toml

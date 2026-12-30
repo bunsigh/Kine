@@ -4,7 +4,7 @@
 | --- | --- |
 | `src` | Kine itself |
 | `assets` | The icon and the pictures on the front page |
-| `tools` | Small helpers for building Kine and making its icon |
+| `tools` | Makes the icon from the picture |
 | `assets/libraries.txt` | Windows' libraries that Kine only takes from Windows' own folder, never from next to `Kine.exe` |
 | `licences` | Licences of other people's work inside Kine |
 

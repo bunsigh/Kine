@@ -1,9 +1,0 @@
-# Copy this to config.toml and put in the full path of your copy.
-# See tools/dlltool.rs for why this is here.
-[target.x86_64-pc-windows-gnu]
-rustflags = ["-Cdlltool=C:/path/to/kine/tools/dlltool.exe"]
-
-# See tools/cc.rs for why this is here.
-[env]
-CC_x86_64_pc_windows_gnu = "C:/path/to/kine/tools/cc.exe"
-AR_x86_64_pc_windows_gnu = "C:/path/to/kine/tools/cc.exe"

@@ -23,22 +23,6 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
-/// Notes for Windows about how to start this program. The linker finds them by their name.
-#[repr(C, align(8))]
-struct LoadConfig([u32; 80]);
-
-/// Without this, Windows looks for its own libraries next to Kine.exe first. Somebody could put a fake one
-/// there, for example in Downloads, and Kine would run it.
-#[used]
-#[unsafe(export_name = "_load_config_used")]
-static LOAD_CONFIG: LoadConfig = {
-    const ONLY_FROM_SYSTEM32: u32 = 0x800;
-    let mut c = [0; 80];
-    c[0] = size_of::<LoadConfig>() as u32;
-    c[19] = ONLY_FROM_SYSTEM32 << 16; // DependentLoadFlags, the upper half
-    LoadConfig(c)
-};
-
 /// As long as this exists, no second Kine opens.
 static ONLY_ONE: AtomicIsize = AtomicIsize::new(0);
 

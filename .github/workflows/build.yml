@@ -1,0 +1,17 @@
+# Builds Kine.exe from this code, with Microsoft's tools. Releases use the file made here.
+name: Build
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup default 1.101.0
+      - run: cargo build --release --locked
+      - run: Get-FileHash target/release/Kine.exe | Format-List Hash
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Kine
+          path: target/release/Kine.exe
