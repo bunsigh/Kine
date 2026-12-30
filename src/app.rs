@@ -23,7 +23,7 @@ use crate::dot;
 use crate::icon;
 use crate::recorder::{self, Job, Volumes};
 use crate::replay::Ring;
-use crate::settings::{RATE_LIMITS, REPLAY_LIMITS, Settings, Shortcut};
+use crate::settings::{RATES, REPLAY_LIMITS, Settings, Shortcut};
 use crate::startup;
 use crate::theme::{self, Colours, OWN, THEMES, now as colours};
 use crate::tray::{self, Look, Pick};
@@ -869,7 +869,13 @@ impl App {
     }
 
     fn frame_rate(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
-        settings.fps = self.number(ui, "Frame rate", settings.fps as u32, RATE_LIMITS, "fps") as i64;
+        row(ui, "Frame rate", |ui| {
+            list(ui, "frame rate", format!("{} fps", settings.fps), |ui| {
+                for fps in RATES {
+                    ui.selectable_value(&mut settings.fps, fps, format!("{fps} fps"));
+                }
+            })
+        });
     }
 
     /// A box to type a number in.
