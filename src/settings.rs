@@ -94,13 +94,9 @@ pub struct Settings {
     pub own_theme: [Rgb; 3],
 }
 
-/// The ones in the list. Any other number can be typed in.
-pub const RATES: [(u32, &str); 3] = [(30, "30 fps"), (60, "60 fps"), (120, "120 fps")];
 pub const RATE_LIMITS: (u32, u32) = (10, 120);
 /// In seconds. At 1080p the longest one takes about 4 GB while it is on.
 pub const REPLAY_LIMITS: (u32, u32) = (5, 1200);
-pub const REPLAYS: [(u32, &str); 4] =
-    [(30, "Last 30 seconds"), (60, "Last minute"), (120, "Last 2 minutes"), (300, "Last 5 minutes")];
 
 impl Default for Settings {
     fn default() -> Self {
@@ -115,7 +111,7 @@ impl Default for Settings {
             fps: 60,
             sound_from: Vec::new(),
             replay: 0,
-            replay_length: 120,
+            replay_length: 30,
             replay_shortcut: Shortcut { ctrl: false, alt: true, shift: false, key: 121 }, // Alt + F10
             to_tray: true,
             on_top: false,
@@ -260,8 +256,8 @@ mod tests {
         };
         assert_eq!(read("75", "45"), (75, 45));
         assert_eq!(read("10", "1200"), (10, 1200));
-        assert_eq!(read("121", "1201"), (60, 120));
-        assert_eq!(read("fast", "4"), (60, 120));
+        assert_eq!(read("121", "1201"), (60, 30));
+        assert_eq!(read("fast", "4"), (60, 30));
     }
 
     #[test]
@@ -298,6 +294,6 @@ mod tests {
         // Version 1.0.0 had no line for on or off.
         let old = |n| Settings::read(&format!("replay seconds = {n}\nreplay shortcut = alt 121"));
         assert_eq!((old(60).replay, old(60).replay_length), (60, 60));
-        assert_eq!((old(0).replay, old(0).replay_length), (0, 120));
+        assert_eq!((old(0).replay, old(0).replay_length), (0, 30));
     }
 }
