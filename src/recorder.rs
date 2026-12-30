@@ -139,6 +139,45 @@ impl Drop for Media {
     }
 }
 
+/// Windows slows programs down when their window is covered or away. Not while this exists.
+struct FullSpeed;
+
+static AT_FULL_SPEED: AtomicU32 = AtomicU32::new(0);
+
+impl FullSpeed {
+    fn new() -> Self {
+        // A recording and a replay can run at the same time.
+        if AT_FULL_SPEED.fetch_add(1, Ordering::Relaxed) == 0 {
+            allow_slowing(false);
+        }
+        Self
+    }
+}
+
+impl Drop for FullSpeed {
+    fn drop(&mut self) {
+        if AT_FULL_SPEED.fetch_sub(1, Ordering::Relaxed) == 1 {
+            allow_slowing(true);
+        }
+    }
+}
+
+fn allow_slowing(yes: bool) {
+    let set = |what: u32| {
+        let how = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: if yes { 0 } else { what }, // nothing to control means Windows decides
+            StateMask: 0,
+        };
+        let size = size_of_val(&how) as u32;
+        unsafe { SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &how as *const _ as _, size) }
+    };
+    let speed = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    if set(speed | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION).is_err() {
+        let _ = set(speed); // older Windows
+    }
+}
+
 fn file_name() -> String {
     let t = unsafe { GetLocalTime() };
     format!("{:04}-{:02}-{:02} {:02}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
@@ -231,6 +270,7 @@ pub fn keep_replay(job: Job, ring: &Arc<Ring>, stop: &AtomicBool, begun: impl Fn
 
 fn run(job: &Job, out: &Output, stop: &AtomicBool, begun: impl Fn(i64), ending: impl Fn()) -> Result<Ended, String> {
     let asked = Instant::now();
+    let _speed = FullSpeed::new();
     // Listen first, so the sound is already running at the first picture.
     let mut sounds: Vec<(Source, Listener)> = Vec::new();
     for source in &job.sound {
@@ -242,7 +282,7 @@ fn run(job: &Job, out: &Output, stop: &AtomicBool, begun: impl Fn(i64), ending: 
 
     let device = video::make_device().map_err(|e| format!("The graphics card did not start ({})", e.message()))?;
     let capture =
-        Capture::start(&device, job.target).map_err(|e| format!("Can't record that window ({})", e.message()))?;
+        Capture::start(&device, job.target, job.fps).map_err(|e| format!("Can't record that window ({})", e.message()))?;
     let mut picture = loop {
         if let Some(p) = capture.take() {
             break p;
@@ -288,6 +328,7 @@ fn run(job: &Job, out: &Output, stop: &AtomicBool, begun: impl Fn(i64), ending: 
     };
 
     let mut frame = 0i64;
+    let mut new = true;
     let mut problem = None;
     let mut window_closed = false;
     while !stop.load(Ordering::Relaxed) {
@@ -298,14 +339,16 @@ fn run(job: &Job, out: &Output, stop: &AtomicBool, begun: impl Fn(i64), ending: 
         }
         alarm.wait_until(start + video::frame_time(frame, job.fps));
         match capture.take() {
-            Some(new) => picture = new,
+            Some(p) => (picture, new) = (p, true),
             None => report.repeated += 1,
         }
         // Normally one frame. More if the PC was busy, so the video never falls behind the sound.
         let mut step = || -> windows::core::Result<()> {
             let passed = now() - start;
             while video::frame_time(frame, job.fps) <= passed {
-                if !writer.picture(&picture, frame)? {
+                if writer.picture(&picture, new, frame)? {
+                    new = false;
+                } else {
                     report.skipped += 1;
                 }
                 frame += 1;
